@@ -39,6 +39,14 @@ typedef struct {
 	size_t cap;
 } mc_blob_t;
 
+unsigned char *mc_image_read_rgb(const char *path, int *width, int *height) {
+	return stbi_load(path, width, height, NULL, 3);
+}
+
+int mc_image_write_rgb(const char *path, const unsigned char *rgb, int width, int height) {
+	return stbi_write_png(path, width, height, 3, rgb, width * 3) ? 0 : -1;
+}
+
 static void blob_write(void *ctx, void *data, int size) {
 	mc_blob_t *b = (mc_blob_t *)ctx;
 	if (b->size + (size_t)size > b->cap) {
@@ -98,4 +106,48 @@ unsigned char *mc_image_make_missing_placeholder(size_t *out_size) {
 	}
 	*out_size = blob.size;
 	return blob.data;
+}
+
+/* Resolve a virtual Q3 texture path (e.g. "models/foo/bar.tga") to an
+   on-disk file by searching `roots` in order.  Tries the path as-is
+   first, then substitutes the file extension with the most common image
+   extensions.  Writes the resolved absolute path into `out_resolved`
+   and returns 1 if the file was found, 0 otherwise. */
+int mc_find_texture_file(const char *texPath, const char *const *roots, char *out_resolved, size_t out_size) {
+	if (!texPath || !texPath[0])
+		return 0;
+
+	char stem[MC_MAX_PATH];
+	mc_q_strncpy(stem, texPath, sizeof(stem));
+	mc_strip_extension(stem);
+
+	const char *orig_ext = strrchr(texPath, '.');
+	static const char *fallback_exts[] = {".png", ".tga", ".jpg", ".jpeg", ".webp", NULL};
+
+	for (int rr = 0; !roots || roots[rr]; ++rr) {
+		const char *root = roots ? roots[rr] : "";
+		if (!root)
+			break;
+		for (int ei = -1; ei < 0 || fallback_exts[ei]; ++ei) {
+			const char *ext = (ei < 0) ? (orig_ext ? orig_ext : "") : fallback_exts[ei];
+			if (ei < 0 && !ext[0])
+				continue;
+			char rel[MC_MAX_PATH];
+			snprintf(rel, sizeof(rel), "%s%s", stem, ext);
+			char abs[MC_MAX_PATH];
+			if (root[0])
+				mc_join_path(abs, sizeof(abs), root, rel);
+			else
+				mc_q_strncpy(abs, rel, sizeof(abs));
+			FILE *f = fopen(abs, "rb");
+			if (f) {
+				fclose(f);
+				mc_q_strncpy(out_resolved, abs, out_size);
+				return 1;
+			}
+		}
+		if (!roots)
+			break;
+	}
+	return 0;
 }

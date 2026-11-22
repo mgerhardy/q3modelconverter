@@ -411,13 +411,19 @@ void mc_surface_alloc_blend(mc_surface_t *s);
 void mc_model_set_joints(mc_model_t *m, int numJoints);
 
 /* Format detection. */
-typedef enum { MC_FMT_UNKNOWN, MC_FMT_GLTF, MC_FMT_GLB, MC_FMT_MD3, MC_FMT_IQM, MC_FMT_MDR, MC_FMT_ASE, MC_FMT_3DS } mc_format_t;
+typedef enum { MC_FMT_UNKNOWN, MC_FMT_GLTF, MC_FMT_GLB, MC_FMT_MD3, MC_FMT_IQM, MC_FMT_MDR, MC_FMT_ASE, MC_FMT_3DS, MC_FMT_MAP } mc_format_t;
 
 mc_format_t mc_guess_format(const char *path);
 const char *mc_format_name(mc_format_t f);
 
 /* Conversion entry points (each returns 0 on success). */
 int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint);
+int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path);
+int mc_save_map(const char *path, const mc_model_t *m, double scale);
+int mc_save_map_with_options(const char *path, const mc_model_t *m, double scale, float ratio,
+							 const char *const *asset_roots);
+int mc_map_texture_directory(const char *path, char dir[MC_MAX_PATH], char prefix[MC_MAX_QPATH]);
+void mc_copy_map_textures(const char *path, mc_model_t *m, const char *const *asset_roots);
 /* `asset_roots` is an optional NULL-terminated array of directories
    searched for textures referenced by surfaces.  When the file is found
    it is either embedded into the .glb binary chunk or copied next to
@@ -484,6 +490,7 @@ int mc_subdivide(mc_model_t *m, int iterations);
    are applied to every frame so animated meshes stay coherent.  UVs
    are interpolated, normals are recomputed.  Returns 0 on success. */
 int mc_decimate(mc_model_t *m, float ratio);
+int mc_decimate_map(mc_model_t *m, float ratio);
 
 /* For every surface that currently has lod==0, generate `numLods`
    additional lower-detail copies (lod = 1..numLods) by duplicating the
@@ -504,6 +511,9 @@ void mc_q3shader_add_search_path(const char *dir);
 /* Decode an image (TGA/BMP/JPEG/PNG/...) from memory and re-encode it
    as PNG.  Caller frees the returned buffer.  Returns NULL on failure. */
 unsigned char *mc_image_to_png(const unsigned char *src, size_t src_size, size_t *out_size);
+unsigned char *mc_image_read_rgb(const char *path, int *width, int *height);
+int mc_image_write_rgb(const char *path, const unsigned char *rgb, int width, int height);
+int mc_find_texture_file(const char *path, const char *const *roots, char *resolved, size_t size);
 unsigned char *mc_image_make_missing_placeholder(size_t *out_size);
 
 /* Quake3 player animation.cfg I/O. */

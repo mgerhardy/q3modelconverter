@@ -29,6 +29,7 @@ _modelconverter() {
                 '--player[force player-bundle mode]' \
                 '--subdivide[Loop subdivision iterations]:n' \
                 '--decimate[keep ratio of triangles]:ratio' \
+                '--map-scale[map units per input unit]:scale' \
                 '--gen-lods[generate LOD levels]:n' \
                 '--gen-lod-ratios[triangle-keep ratios per LOD]:ratios' \
                 '--asset-root[texture search dir]:dir:_directories' \

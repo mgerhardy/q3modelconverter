@@ -34,11 +34,12 @@ static void print_help(const char *prog) {
 		   "       %s --validate -i <file>\n"
 		   "       %s --player -i <dir> -o <output>\n"
 		   "\n"
-		   "Supported formats: .gltf .glb .md3 .iqm .mdr .ase .3ds\n"
+		   "Model formats: .gltf .glb .md3 .iqm .mdr .ase .3ds\n"
+		   "Additional output: .map (Quake 3 detail brushes)\n"
 		   "\n"
 		   "Options:\n"
 		   "  -i, --input  <path>   input model file\n"
-		   "  -o, --output <path>   output model file\n"
+		   "  -o, --output <path>   output model or map source file\n"
 		   "      --fps <N>         glTF animation sample fps hint (default 15)\n"
 		   "      --skin            also emit a .skin file beside the output\n"
 		   "      --shader          also emit a .shader file beside the output\n"
@@ -54,6 +55,9 @@ static void print_help(const char *prog) {
 		   "                        keeps R*100%% of triangles per surface (0..1).  Like\n"
 		   "                        Blender's Decimate > Collapse; UVs preserved, animation\n"
 		   "                        kept coherent across frames\n"
+		   "      --map-scale <N>   map units per input unit (glTF/GLB: 64, otherwise: 1)\n"
+		   "                        .map fits convex brushes and quadratic patches\n"
+		   "                        Use --decimate to override the fitting mesh density\n"
 		   "      --gen-lods [N]    auto-generate N additional LOD levels (default 2; max\n"
 		   "                        MD3_MAX_LODS-1) using QEM decimation.  Non-player MD3\n"
 		   "                        output emits sibling files <name>_1.md3 / <name>_2.md3;\n"
@@ -231,6 +235,7 @@ int main(int argc, char **argv) {
 					   "  --skin-in <p>      apply an existing .skin file\n"
 					   "  --subdivide <N>    Loop subdivision iterations\n"
 					   "  --decimate <R>     keep R*100%% of triangles\n"
+					   "  --map-scale <N>    map units per input unit (glTF/GLB: 64, otherwise: 1)\n"
 					   "  --gen-lods [N]     auto-generate N LOD levels\n"
 					   "  --asset-root <d>   texture search directory\n"
 					   "  -v, --verbose      verbose output\n"
@@ -291,7 +296,8 @@ int main(int argc, char **argv) {
 	int no_auto_shader = 0;
 	int player_mode = 0;
 	int subdivide_levels = 0;
-	float decimate_ratio = 1.0f;
+	float decimate_ratio = -1.0f;
+	double map_scale = 0.0;
 	int gen_lods = 0;            /* number of additional LOD levels to generate (0 = off) */
 	float gen_lod_ratios[8] = {0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f, 0.015625f, 0.0078125f, 0.00390625f};
 
@@ -332,9 +338,23 @@ int main(int argc, char **argv) {
 			subdivide_levels = atoi(argv[++i]);
 			if (subdivide_levels < 0) subdivide_levels = 0;
 		} else if (!strcmp(a, "--decimate") && i + 1 < argc) {
-			decimate_ratio = (float)atof(argv[++i]);
+			const char *value = argv[++i];
+			char *end;
+			decimate_ratio = strtof(value, &end);
+			if (end == value || *end || !isfinite(decimate_ratio)) {
+				MC_ERR("error: --decimate expects a finite ratio\n");
+				return 2;
+			}
 			if (decimate_ratio < 0.0f) decimate_ratio = 0.0f;
 			if (decimate_ratio > 1.0f) decimate_ratio = 1.0f;
+		} else if (!strcmp(a, "--map-scale") && i + 1 < argc) {
+			const char *value = argv[++i];
+			char *end;
+			map_scale = strtod(value, &end);
+			if (end == value || *end || !isfinite(map_scale) || map_scale <= 0.0) {
+				MC_ERR("error: --map-scale expects a positive finite number\n");
+				return 2;
+			}
 		} else if (!strcmp(a, "--gen-lods")) {
 			/* Optional integer argument: number of LODs to generate (default 2). */
 			gen_lods = 2;
@@ -396,11 +416,23 @@ int main(int argc, char **argv) {
 	mc_format_t inFmt = MC_FMT_UNKNOWN;
 	if (!player_mode || !path_is_directory(input)) {
 		inFmt = mc_guess_format(input);
+		if (inFmt == MC_FMT_MAP) {
+			MC_ERR("error: .map is an output-only format\n");
+			return 2;
+		}
 		if (inFmt == MC_FMT_UNKNOWN && !player_mode) {
 			MC_ERR("error: cannot detect input format from extension: %s\n", input);
 			return 2;
 		}
 	}
+
+	int map_output = !info_only && mc_guess_format(output) == MC_FMT_MAP;
+	if (map_output && path_is_directory(output)) {
+		MC_ERR("error: .map output must be a file: %s\n", output);
+		return 2;
+	}
+	if (map_scale == 0.0)
+		map_scale = inFmt == MC_FMT_GLB || inFmt == MC_FMT_GLTF ? 64.0 : 1.0;
 
 	mc_model_t model;
 	mc_model_init(&model);
@@ -412,7 +444,7 @@ int main(int argc, char **argv) {
 		switch (inFmt) {
 		case MC_FMT_GLTF:
 		case MC_FMT_GLB:
-			rc = mc_load_gltf(input, &model, fps);
+			rc = map_output ? mc_load_gltf_for_map(input, &model, fps, output) : mc_load_gltf(input, &model, fps);
 			break;
 		case MC_FMT_MD3:
 			rc = mc_load_md3(input, &model);
@@ -521,7 +553,7 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	if (decimate_ratio < 1.0f) {
+	if (!map_output && decimate_ratio >= 0.0f && decimate_ratio < 1.0f) {
 		MC_LOG("decimate: keeping %.1f%% of triangles per surface\n", decimate_ratio * 100.0f);
 		if (mc_decimate(&model, decimate_ratio) != 0) {
 			MC_ERR("error: decimation failed\n");
@@ -530,7 +562,7 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	if (gen_lods > 0) {
+	if (!map_output && gen_lods > 0) {
 		MC_LOG("gen-lods: generating %d additional LOD level(s)\n", gen_lods);
 		if (mc_gen_lods(&model, gen_lods, gen_lod_ratios) != 0) {
 			MC_ERR("error: LOD generation failed\n");
@@ -654,6 +686,11 @@ int main(int argc, char **argv) {
 			break;
 		case MC_FMT_3DS:
 			wrc = mc_save_3ds(output, &model);
+			break;
+		case MC_FMT_MAP:
+			if (inFmt != MC_FMT_GLTF && inFmt != MC_FMT_GLB)
+				mc_copy_map_textures(output, &model, asset_roots);
+			wrc = mc_save_map_with_options(output, &model, map_scale, decimate_ratio, asset_roots);
 			break;
 		default:
 			break;

@@ -563,6 +563,50 @@ static int round_trip_tris(const char *label, const char *path,
 	return rc;
 }
 
+static int test_map_export(const char *path) {
+	mc_model_t m;
+	mc_model_init(&m);
+	mc_model_add_frame(&m);
+	mc_surface_t *s = mc_model_add_surface(&m);
+	mc_surface_alloc(s, 8, 4, 1);
+	const float xyz[] = {0,0,0, 0,1,0, 1,0,0, 1,1,0, 3,0,0, 3,1,0, 4,0,0, 4,1,0.08f};
+	const float uv[] = {0,0, 0,1, 1,0, 1,1, 0,0, 0,1, 1,0, 1,1};
+	const int indices[] = {0,1,2, 2,1,3, 4,5,6, 6,5,7};
+	memcpy(s->xyz, xyz, sizeof(xyz));
+	memcpy(s->st, uv, sizeof(uv));
+	memcpy(s->indices, indices, sizeof(indices));
+	mc_q_strncpy(s->shader, "textures/test/face.jpg", sizeof(s->shader));
+	CHECK(mc_save_map(path, &m, 4.0) == 0, "map export failed");
+	unsigned char *contents = mc_read_file(path, NULL);
+	CHECK(contents != NULL, "cannot read exported map");
+	const char *first = strstr((const char *)contents, "\nbrushDef\n{\n");
+	CHECK(first && !strstr(first + 1, "\nbrushDef\n{\n"), "planar triangles should share a brush");
+	const char *patch = strstr(first, "\npatchDef2\n{\n");
+	CHECK(patch && strstr(patch, "( 3 3 0 0 0 )") && !strstr(patch + 1, "\npatchDef2\n{\n"),
+		  "bent faces should share a quadratic patch");
+	CHECK(strstr(first, "( 0 0 0 ) ( 0 4 0 ) ( 4 0 0 ) ( ( 0 0.25 0 ) ( 0.25 0 0 ) ) "
+						"test/face 134217728 0 0"), "scaled map face or UV matrix differs");
+	CHECK(strstr(first, "( 0 0 -0.5 ) ( 4 0 -0.5 ) ( 0 4 -0.5 )"), "brush must extrude inwards");
+	free(contents);
+	char dir[MC_MAX_PATH], prefix[MC_MAX_QPATH], image[MC_MAX_PATH];
+	CHECK(mc_map_texture_directory(path, dir, prefix) == 0, "cannot create map texture directory");
+	mc_join_path(image, sizeof(image), dir, "face.png");
+	const unsigned char rgb[] = {220, 100, 40};
+	CHECK(mc_image_write_rgb(image, rgb, 1, 1) == 0, "could not write source image");
+	mc_join_path(s->texture, sizeof(s->texture), prefix, "face.png");
+	CHECK(mc_save_map(path, &m, 4.0) == 0, "textured map export failed");
+	mc_join_path(image, sizeof(image), dir, "b0_0.png");
+	int width, height;
+	unsigned char *atlas = mc_image_read_rgb(image, &width, &height);
+	CHECK(atlas && width > 1 && height > 1 && memcmp(atlas, rgb, sizeof(rgb)) == 0,
+		  "map atlas must contain reprojected base color");
+	free(atlas);
+	s->indices[0] = s->numVerts;
+	CHECK(mc_save_map(path, &m, 4.0) != 0, "invalid map triangle index accepted");
+	mc_model_free(&m);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *tmp = (argc > 1) ? argv[1] : ".";
 	char path[1024];
@@ -587,6 +631,8 @@ int main(int argc, char **argv) {
 	rc |= round_trip_tris("ase ", path, mc_save_ase, mc_load_ase, &cube);
 	snprintf(path, sizeof(path), "%s/cube.3ds", tmp);
 	rc |= round_trip_tris("3ds ", path, mc_save_3ds, mc_load_3ds, &cube);
+	snprintf(path, sizeof(path), "%s/isolated_faces.map", tmp);
+	rc |= test_map_export(path);
 
 	mc_model_free(&cube);
 

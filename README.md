@@ -166,6 +166,15 @@ modelconverter convert upper.md3 upper.glb
 modelconverter player models/players/fatpad/ fatpad.glb
 ```
 
+To fit editable Quake 3 brushes and patches to a model, export it to `.map`:
+
+```bash
+modelconverter convert forklift.glb forklift.map
+```
+
+The [map export reference](docs/cli-reference.md#map-sources) covers
+simplification, texture files, and scale.
+
 Both forms work interchangeably. `--quiet` silences info/debug output
 (errors only); `--verbose` enables debug-level tracing. `--validate`
 runs format-limit and sanity checks on the input and exits non-zero if

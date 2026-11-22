@@ -32,7 +32,7 @@ and LOD generation.
 Input model file or player directory.
 .TP
 .BR \-o ", " \-\-output " " \fIpath\fR
-Output model file or directory.
+Output model, Quake 3 .map source, or player directory.
 .TP
 .BI \-\-fps " N"
 glTF animation sample rate hint (default 15).
@@ -63,6 +63,12 @@ Apply N iterations of Loop subdivision.
 .TP
 .BI \-\-decimate " R"
 QEM decimation keeping R*100% of triangles (0..1).
+Dense .map exports start with a fitting mesh of roughly 1,100 triangles.
+Use 1 to fit brushes and quadratic patches to the full input mesh.
+.TP
+.BI \-\-map\-scale " N"
+Map units per input unit. Defaults to 64 for glTF/GLB and 1 for other
+inputs. The .map uses the first pose and base LOD.
 .TP
 .BI \-\-gen\-lods " [N]"
 Auto-generate N additional LOD levels (default 2; max MD3_MAX_LODS\-1).
@@ -98,12 +104,14 @@ Errors only.
 Show help.
 .SH FORMATS
 MD3 (vertex animation), IQM (skeletal), MDR (skeletal, including
-compressed frames), glTF 2.0 / GLB.
+compressed frames), glTF 2.0 / GLB, ASE, and 3DS.
+Quake 3 .map brush primitives are supported for output.
 .SH EXAMPLES
 .nf
 modelconverter -i player.glb -o upper.md3
 modelconverter --info -i upper.md3
 modelconverter --player -i models/players/padman/ -o padman.glb
+modelconverter convert forklift.glb forklift.map
 .fi
 .SH AUTHOR
 World of Padman Team

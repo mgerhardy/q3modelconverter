@@ -201,10 +201,92 @@ static void normalize3(double v[3]) {
 	if (l > 1e-30) { v[0] /= l; v[1] /= l; v[2] /= l; }
 }
 
-static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
+static void face_normal(const float *a, const float *b, const float *c, double n[3]) {
+	double u[3], v[3];
+	for (int k = 0; k < 3; ++k) {
+		u[k] = (double)b[k] - a[k];
+		v[k] = (double)c[k] - a[k];
+	}
+	n[0] = u[1]*v[2] - u[2]*v[1];
+	n[1] = u[2]*v[0] - u[0]*v[2];
+	n[2] = u[0]*v[1] - u[1]*v[0];
+}
+
+static int preserves_faces(const int_vec_t *incident, const int *triV, const float *xyz,
+						   int from, int into, const float merged[3]) {
+	for (int i = 0; i < incident->count; ++i) {
+		const int *v = &triV[incident->items[i] * 3];
+		if (v[0] == into || v[1] == into || v[2] == into)
+			continue;
+		const float *a[3], *b[3];
+		for (int k = 0; k < 3; ++k) {
+			a[k] = &xyz[v[k] * 3];
+			b[k] = v[k] == from ? merged : a[k];
+		}
+		double old[3], next[3];
+		face_normal(a[0], a[1], a[2], old);
+		face_normal(b[0], b[1], b[2], next);
+		double dot = 0.0, oldArea2 = 0.0, nextArea2 = 0.0;
+		for (int k = 0; k < 3; ++k) {
+			dot += old[k] * next[k];
+			oldArea2 += old[k] * old[k];
+			nextArea2 += next[k] * next[k];
+		}
+		if (dot <= 0.25 * sqrt(oldArea2 * nextArea2) || nextArea2 < 1e-40)
+			return 0;
+	}
+	return 1;
+}
+
+typedef struct {
+	float attributes[5];
+	int index;
+} map_vertex_t;
+
+static int compare_map_vertices(const void *a, const void *b) {
+	const map_vertex_t *v = a, *w = b;
+	return memcmp(v->attributes, w->attributes, sizeof(v->attributes));
+}
+
+static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, int *parent) {
+	/* ASE and 3DS expand shared vertices. Recover adjacency across matching UVs. */
+	map_vertex_t *vertices = mc_calloc((size_t)s->numVerts, sizeof(*vertices));
+	int *remap = mc_malloc((size_t)s->numVerts * sizeof(*remap));
+	for (int i = 0; i < s->numVerts; ++i) {
+		memcpy(vertices[i].attributes, &s->xyz[(size_t)i * 3], 3 * sizeof(float));
+		for (int k = 0; k < 3; ++k)
+			if (vertices[i].attributes[k] == 0.0f)
+				vertices[i].attributes[k] = 0.0f;
+		if (s->st)
+			memcpy(vertices[i].attributes + 3, &s->st[(size_t)i * 2], 2 * sizeof(float));
+		vertices[i].index = i;
+	}
+	qsort(vertices, (size_t)s->numVerts, sizeof(*vertices), compare_map_vertices);
+	int first = 0;
+	for (int i = 0; i < s->numVerts; ++i) {
+		if (compare_map_vertices(&vertices[first], &vertices[i]) != 0)
+			first = i;
+		int vertex = vertices[i].index, anchor = vertices[first].index;
+		remap[vertex] = anchor;
+		if (alive && vertex != anchor) {
+			alive[vertex] = 0;
+			parent[vertex] = anchor;
+		}
+	}
+	for (size_t i = 0; i < (size_t)s->numTris * 3; ++i)
+		indices[i] = remap[indices[i]];
+	free(remap);
+	free(vertices);
+}
+
+static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int for_map) {
 	const int oldVerts = s->numVerts;
 	const int oldTris = s->numTris;
-	if (targetTris >= oldTris || oldTris <= 1) return 0;
+	if (targetTris >= oldTris || oldTris <= 1) {
+		if (for_map && oldTris > 1)
+			weld_map_indices(s, s->indices, NULL, NULL);
+		return 0;
+	}
 	if (targetTris < 1) targetTris = 1;
 
 	/* --- Allocate working state ------------------------------------ */
@@ -217,6 +299,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 	for (int i = 0; i < oldVerts; ++i) { vertAlive[i] = 1; vertParent[i] = -1; }
 	for (int i = 0; i < oldTris; ++i) triAlive[i] = 1;
 	memcpy(triV, s->indices, sizeof(int) * (size_t)oldTris * 3);
+	if (for_map)
+		weld_map_indices(s, triV, vertAlive, vertParent);
 
 	/* Per-vertex (frame_count x 3) positions, accumulated independently
 	   per frame - this is the buffer we update in place during
@@ -283,7 +367,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 			int a = idx[k], b = idx[(k + 1) % 3];
 			uint64_t key = EDGE_KEY(a, b);
 			uint64_t mask = (uint64_t)(hashCap - 1);
-			uint64_t h = (key ^ (key >> 33)) & mask;
+			uint64_t hash = (key ^ (key >> 33)) * UINT64_C(0xff51afd7ed558ccd);
+			uint64_t h = (hash ^ (hash >> 33)) & mask;
 			for (;;) {
 				if (eh[h].key == (uint64_t)-1) {
 					eh[h].key = key; eh[h].tri = t; eh[h].side = 1;
@@ -321,7 +406,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 						n[0] * e[1] - n[1] * e[0]};
 		normalize3(pn);
 		double pd = -(pn[0] * pa[0] + pn[1] * pa[1] + pn[2] * pa[2]);
-		const double bndWeight = 1024.0;
+		double bndWeight = for_map ? 16.0 * (ux*ux + uy*uy + uz*uz) : 1024.0;
 		qem_t plane;
 		qem_zero(&plane);
 		qem_add_plane(&plane, pn[0], pn[1], pn[2], pd, bndWeight);
@@ -365,7 +450,10 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 		for (int i = 0; i < vertTris[v0].count; ++i) {
 			int t = vertTris[v0].items[i];
 			if (!triAlive[t]) continue;
-			if (iv_contains(&vertTris[v1], t)) { shared = 1; break; }
+			if (iv_contains(&vertTris[v1], t)) {
+				++shared;
+				if (!for_map) break;
+			}
 		}
 		if (!shared) continue;
 		/* Recompute the cost from current quadrics; if it moved, re-push and
@@ -373,7 +461,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 		qem_t sum = Q[v0]; qem_add(&sum, &Q[v1]);
 		double tParam, cost;
 		cost = edge_optimum(&sum, &xyz[v0 * 3], &xyz[v1 * 3], &tParam);
-		if (cost > e.cost + EPS_COST) {
+		double tolerance = for_map ? cost * 1e-6 : EPS_COST;
+		if (cost > e.cost + tolerance) {
 			heap_push(&heap, cost, v0, v1);
 			continue;
 		}
@@ -381,6 +470,16 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 		/* --- Perform the collapse: v1 -> v0 ------------------------ */
 		double tt = tParam;
 		double inv_t = 1.0 - tt;
+		if (for_map) {
+			float merged[3];
+			for (int k = 0; k < 3; ++k)
+				merged[k] = (float)(inv_t * xyz[v0 * 3 + k] + tt * xyz[v1 * 3 + k]);
+			/* Keep the last faces of each island and reject folded faces. */
+			if ((shared == vertTris[v0].count && shared == vertTris[v1].count) ||
+				!preserves_faces(&vertTris[v0], triV, xyz, v0, v1, merged) ||
+				!preserves_faces(&vertTris[v1], triV, xyz, v1, v0, merged))
+				continue;
+		}
 		for (int f = 0; f < numFrames; ++f) {
 			float *p0 = &xyz[(size_t)f * oldVerts * 3 + v0 * 3];
 			float *p1 = &xyz[(size_t)f * oldVerts * 3 + v1 * 3];
@@ -568,11 +667,13 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris) {
 /* Public entry point                                                 */
 /* ------------------------------------------------------------------ */
 
-int mc_decimate(mc_model_t *m, float ratio) {
-	if (!m || ratio >= 1.0f) return 0;
+static int decimate_model(mc_model_t *m, float ratio, int for_map) {
+	if (!m || (ratio >= 1.0f && !for_map)) return 0;
 	if (ratio < 0.0f) ratio = 0.0f;
 	for (int i = 0; i < m->numSurfaces; ++i) {
 		mc_surface_t *s = &m->surfaces[i];
+		if (for_map && s->lod != 0)
+			continue;
 		if (s->deform[0]) {
 			/* autosprite / autosprite2 require the original quad layout;
 			   decimating would break the camera-facing math. Pass through
@@ -584,8 +685,8 @@ int mc_decimate(mc_model_t *m, float ratio) {
 		int oldT = s->numTris, oldV = s->numVerts;
 		int targetT = (int)floorf((float)oldT * ratio + 0.5f);
 		if (targetT < 1) targetT = 1;
-		if (targetT >= oldT) continue;
-		if (decimate_surface(s, m->numFrames, targetT) != 0)
+		if (targetT >= oldT && !for_map) continue;
+		if (decimate_surface(s, m->numFrames, targetT, for_map) != 0)
 			return -1;
 		MC_LOG("decimate: surface %d '%s' tris %d->%d (verts %d->%d)\n",
 			   i, s->name, oldT, s->numTris, oldV, s->numVerts);
@@ -619,6 +720,14 @@ int mc_decimate(mc_model_t *m, float ratio) {
 		}
 	}
 	return 0;
+}
+
+int mc_decimate(mc_model_t *m, float ratio) {
+	return decimate_model(m, ratio, 0);
+}
+
+int mc_decimate_map(mc_model_t *m, float ratio) {
+	return decimate_model(m, ratio, 1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -687,7 +796,7 @@ int mc_gen_lods(mc_model_t *m, int numLods, const float *ratios) {
 				continue;
 			}
 			int oldT = dst->numTris, oldV = dst->numVerts;
-			if (decimate_surface(dst, frames, targetT) != 0) {
+			if (decimate_surface(dst, frames, targetT, 0) != 0) {
 				free(baseIdx);
 				return -1;
 			}

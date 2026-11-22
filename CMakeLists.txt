@@ -35,6 +35,8 @@ set(LIB_SRCS
 
 	src/mc_gltf_read.c
 	src/mc_gltf_write.c
+	src/mc_map.c
+	src/mc_map_bake.c
 
 	src/mc_q3shader.c
 	src/mc_animcfg.c

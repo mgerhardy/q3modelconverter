@@ -146,54 +146,6 @@ static void q3_axis_to_quat(const float axis[3][3], float out[4]) {
 	out[3] = qw;
 }
 
-/* Resolve a virtual Q3 texture path (e.g. "models/foo/bar.tga") to an
-   on-disk file by searching `roots` in order.  Tries the path as-is
-   first, then substitutes the file extension with the most common image
-   extensions.  Writes the resolved absolute path into `out_resolved`
-   and the matching MIME type into `out_mime` (heap-allocated).  Returns
-   1 if the file was found, 0 otherwise. */
-static int resolve_texture_file(const char *texPath, const char *const *roots, char *out_resolved, size_t out_size,
-								char **out_mime) {
-	if (!texPath || !texPath[0])
-		return 0;
-
-	char stem[MC_MAX_PATH];
-	mc_q_strncpy(stem, texPath, sizeof(stem));
-	mc_strip_extension(stem);
-
-	const char *orig_ext = strrchr(texPath, '.');
-	static const char *fallback_exts[] = {".png", ".tga", ".jpg", ".jpeg", ".webp", NULL};
-
-	for (int rr = 0; !roots || roots[rr]; ++rr) {
-		const char *root = roots ? roots[rr] : "";
-		if (!root)
-			break;
-		for (int ei = -1; ei < 0 || fallback_exts[ei]; ++ei) {
-			const char *ext = (ei < 0) ? (orig_ext ? orig_ext : "") : fallback_exts[ei];
-			if (ei < 0 && !ext[0])
-				continue;
-			char rel[MC_MAX_PATH];
-			snprintf(rel, sizeof(rel), "%s%s", stem, ext);
-			char abs[MC_MAX_PATH];
-			if (root[0])
-				mc_join_path(abs, sizeof(abs), root, rel);
-			else
-				mc_q_strncpy(abs, rel, sizeof(abs));
-			FILE *f = fopen(abs, "rb");
-			if (f) {
-				fclose(f);
-				mc_q_strncpy(out_resolved, abs, out_size);
-				if (out_mime)
-					*out_mime = guess_mime(abs);
-				return 1;
-			}
-		}
-		if (!roots)
-			break;
-	}
-	return 0;
-}
-
 /* Push one image+texture entry referencing `texPath`.  When asset_roots
    is non-NULL and the file is found on disk, the bytes are either
    embedded into the .glb binary chunk (as_glb=1) or copied next to the
@@ -207,8 +159,8 @@ static cgltf_texture *push_texture(cgltf_data *data, cgltf_image *images, cgltf_
 		return NULL;
 	char resolved[MC_MAX_PATH];
 	resolved[0] = 0;
-	char *mime = NULL;
-	int found = resolve_texture_file(texPath, asset_roots, resolved, sizeof(resolved), &mime);
+	int found = mc_find_texture_file(texPath, asset_roots, resolved, sizeof(resolved));
+	char *mime = found ? guess_mime(resolved) : NULL;
 
 	/* If we couldn't find the texture on disk, embed a tiny magenta/black
 	   checker placeholder so the material is still visibly broken in any

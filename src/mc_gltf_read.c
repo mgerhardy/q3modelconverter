@@ -410,7 +410,8 @@ static unsigned char *b64_decode(const char *in, size_t in_len, size_t *out_len)
 	if (!out)
 		return NULL;
 	size_t o = 0;
-	int bits = 0, val = 0;
+	int bits = 0;
+	unsigned int val = 0;
 	for (size_t i = 0; i < in_len; ++i) {
 		int c = (unsigned char)in[i];
 		if (isspace(c))
@@ -430,13 +431,15 @@ static unsigned char *b64_decode(const char *in, size_t in_len, size_t *out_len)
 }
 
 static void emit_texture(const cgltf_image *img, const char *base_dir, const char *gltf_dir, char *out_relpath,
-						 size_t out_len) {
+						 size_t out_len, const char *stem) {
 	out_relpath[0] = 0;
 	if (!img)
 		return;
 
 	char fileName[MC_MAX_PATH];
-	if (img->name && img->name[0]) {
+	if (stem) {
+		mc_q_strncpy(fileName, stem, sizeof(fileName));
+	} else if (img->name && img->name[0]) {
 		mc_q_strncpy(fileName, img->name, sizeof(fileName));
 		mc_strip_extension(fileName);
 	} else {
@@ -467,11 +470,12 @@ static void emit_texture(const cgltf_image *img, const char *base_dir, const cha
 			char outPath[MC_MAX_PATH];
 			mc_join_path(outPath, sizeof(outPath), base_dir, outRel);
 
+			int rc = -1;
 			if (isB64) {
 				size_t outSize = 0;
 				unsigned char *bin = b64_decode(comma + 1, strlen(comma + 1), &outSize);
 				if (bin) {
-					mc_write_file(outPath, bin, outSize);
+					rc = mc_write_file(outPath, bin, outSize);
 					free(bin);
 				}
 			} else {
@@ -503,24 +507,43 @@ static void emit_texture(const cgltf_image *img, const char *base_dir, const cha
 						}
 						bin[w++] = c;
 					}
-					mc_write_file(outPath, bin, w);
+					rc = mc_write_file(outPath, bin, w);
 					free(bin);
 				}
 			}
-			mc_q_strncpy(out_relpath, outRel, out_len);
+			if (rc == 0 || !stem)
+				mc_q_strncpy(out_relpath, outRel, out_len);
 		} else {
 			/* External file - copy from the gltf's directory. */
 			char src[MC_MAX_PATH];
+			if (stem && strlen(gltf_dir) + strlen(uri) + 2 > sizeof(src))
+				return;
 			mc_join_path(src, sizeof(src), gltf_dir, uri);
+			if (stem)
+				cgltf_decode_uri(src + strlen(src) - strlen(uri));
 			size_t sz = 0;
 			unsigned char *data = mc_read_file(src, &sz);
 			if (!data)
 				return;
-			char outPath[MC_MAX_PATH];
-			mc_join_path(outPath, sizeof(outPath), base_dir, mc_basename(uri));
-			mc_write_file(outPath, data, sz);
+			char outRel[MC_MAX_PATH], outPath[MC_MAX_PATH];
+			mc_q_strncpy(outRel, mc_basename(src), sizeof(outRel));
+			if (stem) {
+				const char *ext = strrchr(outRel, '.');
+				const char *type = "png";
+				if (ext && (!strcasecmp(ext, ".jpeg") || !strcasecmp(ext, ".jpg")))
+					type = "jpg";
+				else if (ext && !strcasecmp(ext, ".tga"))
+					type = "tga";
+				else if (ext && strcasecmp(ext, ".png")) {
+					free(data);
+					return;
+				}
+				snprintf(outRel, sizeof(outRel), "%s.%s", stem, type);
+			}
+			mc_join_path(outPath, sizeof(outPath), base_dir, outRel);
+			if (mc_write_file(outPath, data, sz) == 0 || !stem)
+				mc_q_strncpy(out_relpath, outRel, out_len);
 			free(data);
-			mc_q_strncpy(out_relpath, mc_basename(uri), out_len);
 		}
 	} else if (img->buffer_view && img->buffer_view->buffer && img->buffer_view->buffer->data) {
 		const char *ext = mime_extension(img->mime_type);
@@ -529,9 +552,32 @@ static void emit_texture(const cgltf_image *img, const char *base_dir, const cha
 		char outPath[MC_MAX_PATH];
 		mc_join_path(outPath, sizeof(outPath), base_dir, outRel);
 		const unsigned char *src = (const unsigned char *)img->buffer_view->buffer->data;
-		mc_write_file(outPath, src + img->buffer_view->offset, img->buffer_view->size);
-		mc_q_strncpy(out_relpath, outRel, out_len);
+		if (mc_write_file(outPath, src + img->buffer_view->offset, img->buffer_view->size) == 0 || !stem)
+			mc_q_strncpy(out_relpath, outRel, out_len);
 	}
+}
+
+static const cgltf_texture_view *base_texture(const cgltf_material *mat) {
+	if (!mat)
+		return NULL;
+	if (mat->has_pbr_metallic_roughness && mat->pbr_metallic_roughness.base_color_texture.texture)
+		return &mat->pbr_metallic_roughness.base_color_texture;
+	return mat->emissive_texture.texture ? &mat->emissive_texture : NULL;
+}
+
+static int emit_map_texture(const cgltf_image *image, size_t index, const char *gltf_dir,
+							const char *map_path, mc_surface_t *out) {
+	char dest[MC_MAX_PATH], prefix[MC_MAX_QPATH], stem[32], file[32];
+	if (mc_map_texture_directory(map_path, dest, prefix) != 0)
+		return -1;
+	snprintf(stem, sizeof(stem), "image_%zu", index);
+	emit_texture(image, dest, gltf_dir, file, sizeof(file), stem);
+	if (!file[0])
+		return -1;
+	mc_join_path(out->texture, sizeof(out->texture), prefix, file);
+	mc_strip_extension(file);
+	mc_join_path(out->shader, sizeof(out->shader), prefix, file);
+	return 0;
 }
 
 static void resolve_material(const cgltf_material *mat, const cgltf_data *data, const char *base_dir,
@@ -555,31 +601,27 @@ static void resolve_material(const cgltf_material *mat, const cgltf_data *data, 
 	if (!mat)
 		return;
 
-	const cgltf_texture *tex = NULL;
-	if (mat->has_pbr_metallic_roughness && mat->pbr_metallic_roughness.base_color_texture.texture) {
-		tex = mat->pbr_metallic_roughness.base_color_texture.texture;
-	} else if (mat->emissive_texture.texture) {
-		tex = mat->emissive_texture.texture;
-	}
+	const cgltf_texture_view *base = base_texture(mat);
+	const cgltf_texture *tex = base ? base->texture : NULL;
 
 	if (tex && tex->image && base_dir) {
-		emit_texture(tex->image, base_dir, gltf_dir, out->texture, sizeof(out->texture));
+		emit_texture(tex->image, base_dir, gltf_dir, out->texture, sizeof(out->texture), NULL);
 	}
 	if (mat->normal_texture.texture && mat->normal_texture.texture->image && base_dir) {
-		emit_texture(mat->normal_texture.texture->image, base_dir, gltf_dir, out->normal_map, sizeof(out->normal_map));
+		emit_texture(mat->normal_texture.texture->image, base_dir, gltf_dir, out->normal_map, sizeof(out->normal_map), NULL);
 	}
 	if (mat->emissive_texture.texture && mat->emissive_texture.texture->image && base_dir) {
 		emit_texture(mat->emissive_texture.texture->image, base_dir, gltf_dir, out->emissive_map,
-					 sizeof(out->emissive_map));
+					 sizeof(out->emissive_map), NULL);
 	}
 	if (mat->has_pbr_metallic_roughness && mat->pbr_metallic_roughness.metallic_roughness_texture.texture &&
 		mat->pbr_metallic_roughness.metallic_roughness_texture.texture->image && base_dir) {
 		emit_texture(mat->pbr_metallic_roughness.metallic_roughness_texture.texture->image, base_dir, gltf_dir,
-					 out->mr_map, sizeof(out->mr_map));
+					 out->mr_map, sizeof(out->mr_map), NULL);
 	}
 	if (mat->occlusion_texture.texture && mat->occlusion_texture.texture->image && base_dir) {
 		emit_texture(mat->occlusion_texture.texture->image, base_dir, gltf_dir,
-					 out->occlusion_map, sizeof(out->occlusion_map));
+					 out->occlusion_map, sizeof(out->occlusion_map), NULL);
 		out->occlusion_strength = mat->occlusion_texture.scale;
 	}
 
@@ -676,7 +718,7 @@ static void resolve_material(const cgltf_material *mat, const cgltf_data *data, 
 	   <name>_nh.<ext> -> normal+height
 	   The reader only fills slots that were not already populated by the
 	   glTF material itself or extras above. */
-	if (tex && tex->image) {
+	if (tex && tex->image && base_dir) {
 		if (!out->normal_map[0])
 			companion_probe(tex->image, "_n", gltf_dir, base_dir, out->normal_map, sizeof(out->normal_map));
 		if (!out->normal_height_map[0])
@@ -1065,7 +1107,7 @@ static void extras_parse_skins(const char *json, mc_model_t *m) {
 /* Main loader                                                        */
 /* ------------------------------------------------------------------ */
 
-int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
+static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const char *map_path) {
 	cgltf_options opts = {0};
 	cgltf_data *data = NULL;
 	cgltf_result r = cgltf_parse_file(&opts, path, &data);
@@ -1076,6 +1118,11 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 	r = cgltf_load_buffers(&opts, data, path);
 	if (r != cgltf_result_success) {
 		MC_ERR("gltf: load_buffers failed (%d)\n", (int)r);
+		cgltf_free(data);
+		return -1;
+	}
+	if (map_path && cgltf_validate(data) != cgltf_result_success) {
+		MC_ERR("gltf: invalid scene data\n");
 		cgltf_free(data);
 		return -1;
 	}
@@ -1127,7 +1174,7 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 	   the largest morph-target count across primitives so models written
 	   by us round-trip exactly. */
 	int morphFrames = 1;
-	for (cgltf_size i = 0; i < data->nodes_count; ++i) {
+	for (cgltf_size i = 0; !map_path && i < data->nodes_count; ++i) {
 		const cgltf_node *node = &data->nodes[i];
 		if (!node->mesh)
 			continue;
@@ -1143,13 +1190,13 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 	/* ---- Skeleton: build the global joint table up front so we can
 	   detect skeletal animations in the next step. */
 	int *gltfNode_to_joint = NULL;
-	if (data->nodes_count > 0) {
+	if (!map_path && data->nodes_count > 0) {
 		gltfNode_to_joint = (int *)mc_malloc(sizeof(int) * data->nodes_count);
 		for (cgltf_size i = 0; i < data->nodes_count; ++i)
 			gltfNode_to_joint[i] = -1;
 	}
 	int totalJoints = 0;
-	for (cgltf_size si = 0; si < data->skins_count; ++si) {
+	for (cgltf_size si = 0; !map_path && si < data->skins_count; ++si) {
 		const cgltf_skin *sk = &data->skins[si];
 		for (cgltf_size j = 0; j < sk->joints_count; ++j) {
 			cgltf_size idx = (cgltf_size)(sk->joints[j] - data->nodes);
@@ -1188,7 +1235,7 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 			}
 		}
 	}
-	if (data->animations_count > 0) {
+	if (!map_path && data->animations_count > 0) {
 		float fps = fps_hint > 0.0f ? fps_hint : 15.0f;
 		animFrames = (int *)mc_calloc((size_t)data->animations_count, sizeof(int));
 		animTimeMin = (float *)mc_calloc((size_t)data->animations_count, sizeof(float));
@@ -1319,8 +1366,25 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 		const cgltf_node *node = &data->nodes[i];
 		if (!node->mesh)
 			continue;
+		if (map_path) {
+			const cgltf_node *root = node;
+			while (root->parent)
+				root = root->parent;
+			cgltf_size root_index = 0;
+			while (root_index < scene->nodes_count && scene->nodes[root_index] != root)
+				++root_index;
+			if (root_index == scene->nodes_count)
+				continue;
+		}
 		float world[16];
-		q3_compose_world(node, world);
+		if (map_path)
+			cgltf_node_transform_world(node, world);
+		else
+			q3_compose_world(node, world);
+		int reverse_winding = map_path &&
+			world[0] * (world[5] * world[10] - world[6] * world[9]) +
+			world[1] * (world[6] * world[8] - world[4] * world[10]) +
+			world[2] * (world[4] * world[9] - world[5] * world[8]) < 0;
 
 		const cgltf_mesh *mesh = node->mesh;
 		for (cgltf_size pi = 0; pi < mesh->primitives_count; ++pi) {
@@ -1333,13 +1397,17 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 
 			const cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
 			const cgltf_accessor *jointsAcc = NULL, *weightsAcc = NULL;
+			const cgltf_texture_view *base = map_path ? base_texture(prim->material) : NULL;
+			int uv_index = base ? base->texcoord : 0;
+			if (base && base->has_transform && base->transform.has_texcoord)
+				uv_index = base->transform.texcoord;
 			for (cgltf_size ai = 0; ai < prim->attributes_count; ++ai) {
 				const cgltf_attribute *attr = &prim->attributes[ai];
 				if (attr->type == cgltf_attribute_type_position)
 					posAcc = attr->data;
 				else if (attr->type == cgltf_attribute_type_normal)
 					normAcc = attr->data;
-				else if (attr->type == cgltf_attribute_type_texcoord && !uvAcc)
+				else if (attr->type == cgltf_attribute_type_texcoord && !uvAcc && (!base || attr->index == uv_index))
 					uvAcc = attr->data;
 				else if (attr->type == cgltf_attribute_type_joints && !jointsAcc)
 					jointsAcc = attr->data;
@@ -1372,7 +1440,12 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 			if (s->lod == 0)
 				s->lod = infer_lod_from_node(node);
 
-			resolve_material(prim->material, data, base_dir, gltf_dir, s);
+			resolve_material(prim->material, data, map_path ? NULL : base_dir, gltf_dir, s);
+			if (base && base->texture->image && s->lod == 0 &&
+				emit_map_texture(base->texture->image, (size_t)(base->texture->image - data->images),
+								 gltf_dir, map_path, s) != 0) {
+				MC_ERR("map: could not export texture for '%s'\n", s->name);
+			}
 
 			int numVerts = (int)posAcc->count;
 			int numIdx = prim->indices ? (int)prim->indices->count : numVerts;
@@ -1384,6 +1457,11 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 			read_floats(posAcc, positions, 3);
 			for (int v = 0; v < numVerts; ++v) {
 				mat4_transform_point(world, &positions[v * 3], &s->xyz[v * 3]);
+				if (map_path) {
+					float y = s->xyz[v * 3 + 1];
+					s->xyz[v * 3 + 1] = -s->xyz[v * 3 + 2];
+					s->xyz[v * 3 + 2] = y;
+				}
 			}
 
 			/* Frame-0 normals (or default +Z). */
@@ -1466,6 +1544,16 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 			/* UVs. */
 			if (uvAcc) {
 				read_floats(uvAcc, s->st, 2);
+				if (base && base->has_transform) {
+					const cgltf_texture_transform *tr = &base->transform;
+					float c = cosf(tr->rotation), si = sinf(tr->rotation);
+					for (int v = 0; v < numVerts; ++v) {
+						float u = s->st[v * 2] * tr->scale[0];
+						float t = s->st[v * 2 + 1] * tr->scale[1];
+						s->st[v * 2] = tr->offset[0] + c * u - si * t;
+						s->st[v * 2 + 1] = tr->offset[1] + si * u + c * t;
+					}
+				}
 			}
 
 			/* Indices.  glTF uses CCW front-facing while Q3 (MD3/MDR/IQM)
@@ -1477,22 +1565,22 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 				read_indices(prim->indices, tmp);
 				for (int t = 0; t < numTris; ++t) {
 					s->indices[t * 3 + 0] = tmp[t * 3 + 0];
-					s->indices[t * 3 + 1] = tmp[t * 3 + 2];
-					s->indices[t * 3 + 2] = tmp[t * 3 + 1];
+					s->indices[t * 3 + 1] = tmp[t * 3 + (reverse_winding ? 1 : 2)];
+					s->indices[t * 3 + 2] = tmp[t * 3 + (reverse_winding ? 2 : 1)];
 				}
 				free(tmp);
 			} else {
 				for (int t = 0; t < numTris; ++t) {
 					s->indices[t * 3 + 0] = t * 3 + 0;
-					s->indices[t * 3 + 1] = t * 3 + 2;
-					s->indices[t * 3 + 2] = t * 3 + 1;
+					s->indices[t * 3 + 1] = t * 3 + (reverse_winding ? 1 : 2);
+					s->indices[t * 3 + 2] = t * 3 + (reverse_winding ? 2 : 1);
 				}
 			}
 
 			/* JOINTS_0 / WEIGHTS_0: store up to 4 influences per vertex.
 			   Local skin joint indices are remapped to absolute m->joints
 			   indices via gltfNode_to_joint[]. */
-			if (jointsAcc && weightsAcc && jointsAcc->count == (cgltf_size)numVerts &&
+			if (!map_path && jointsAcc && weightsAcc && jointsAcc->count == (cgltf_size)numVerts &&
 				weightsAcc->count == (cgltf_size)numVerts) {
 				mc_surface_alloc_blend(s);
 				const cgltf_skin *sk = node->skin;
@@ -1525,6 +1613,9 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 			}
 		}
 	}
+
+	if (map_path)
+		goto finish;
 
 	/* Tags. */
 	for (cgltf_size i = 0; i < data->nodes_count; ++i) {
@@ -1818,6 +1909,7 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 		MC_LOG("gltf: sampled %d animation(s), %d joint frames\n",
 			   (int)data->animations_count, totalAnimFrames);
 	}
+finish:
 	free(animFrames);
 	free(animTimeMin);
 	free(animTimeMax);
@@ -1869,4 +1961,12 @@ int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
 	cgltf_free(data);
 	free(gltfNode_to_joint);
 	return 0;
+}
+
+int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
+	return load_gltf(path, out, fps_hint, NULL);
+}
+
+int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path) {
+	return load_gltf(path, out, fps_hint, map_path);
 }

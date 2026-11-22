@@ -6,7 +6,7 @@ _modelconverter() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     subcmds="info validate convert player"
     opts="-i --input -o --output --fps --skin --shader --shader-in --skin-in
-          --no-auto-skin --no-auto-shader --player --subdivide --decimate
+          --no-auto-skin --no-auto-shader --player --subdivide --decimate --map-scale
           --gen-lods --gen-lod-ratios --asset-root --shader-path --shader-depth
           --info --validate -v --verbose -q --quiet -h --help"
 
@@ -19,7 +19,7 @@ _modelconverter() {
         -i|--input|-o|--output|--shader-in|--skin-in|--asset-root|--shader-path)
             COMPREPLY=( $(compgen -f -- "${cur}") )
             return ;;
-        --fps|--subdivide|--decimate|--gen-lods|--gen-lod-ratios|--shader-depth)
+        --fps|--subdivide|--decimate|--map-scale|--gen-lods|--gen-lod-ratios|--shader-depth)
             return ;;
     esac
 
