@@ -787,70 +787,186 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 	mc_model_free(&simplified);
 }
 
-static int write_collision(FILE *f, const region_t *regions, int n, const char *shader, double scale) {
+typedef struct {
+	int lo[3], hi[3], filled;
+} clip_region_t;
+
+typedef struct {
+	size_t stride[3];
+	int *sum;
+} clip_grid_t;
+
+static int clip_count(const clip_grid_t *grid, const clip_region_t *r) {
 	int count = 0;
-	for (int i = 0; i < n; ++i) for (int j = i+1; j < n; ++j) {
-		const region_t *a = &regions[i], *b = &regions[j];
-		if (a->width || b->width || a->axis != b->axis || a->sign == b->sign)
-			continue;
-		const region_t *lo = a->sign < 0 ? a : b, *hi = a->sign < 0 ? b : a;
-		box_t box;
-		double area = 1;
+	for (int mask = 0; mask < 8; ++mask) {
+		size_t index = 0;
+		int sign = 1;
 		for (int k = 0; k < 3; ++k) {
-			if (k == a->axis) {
-				box.lo[k] = lo->plane;
-				box.hi[k] = hi->plane;
-			} else {
-				box.lo[k] = fmax(a->box.lo[k],b->box.lo[k]);
-				box.hi[k] = fmin(a->box.hi[k],b->box.hi[k]);
-				area *= fmax(0,box.hi[k]-box.lo[k]);
-			}
+			int high = mask & (1<<k);
+			index += (high ? r->hi[k] : r->lo[k])*grid->stride[k];
+			sign *= high ? 1 : -1;
 		}
-		if (box.hi[a->axis]-box.lo[a->axis] > 1 && area > .65*fmin(a->area,b->area)) {
-			write_box(f,&box,-1,q3_matrix,shader,shader,scale);
-			++count;
-		}
-	}
-	const region_t *ends[2];
-	int endCount = 0;
-	double front = HUGE_VAL;
-	for (int i = 0; i < n; ++i) {
-		const region_t *r = &regions[i];
-		if (!r->width)
-			front = fmin(front,r->box.lo[1]);
-		else if (!r->radius && endCount < 2)
-			ends[endCount++] = r;
-	}
-	if (endCount == 2 && isfinite(front)) {
-		const box_t *a = &ends[0]->cut, *b = &ends[1]->cut;
-		double y = fmax(a->lo[1],b->lo[1]), z = fmin(a->lo[2],b->lo[2])-1;
-		if (front-y > 2 && fabs(a->lo[1]-b->lo[1]) < 1 && a->hi[0] < b->lo[0]) {
-			const box_t bridge = {{a->lo[0],y,z-fmin(8,(front-y)*.3)},{b->hi[0],front,z}};
-			write_box(f,&bridge,-1,q3_matrix,shader,shader,scale);
-			++count;
-		}
-	}
-	for (int i = 0; i < n; ++i) {
-		const region_t *r = &regions[i];
-		if (!r->radius || r->extent < 2*M_PI-.001)
-			continue;
-		enum { SIDES = 12 };
-		double points[2][SIDES][3];
-		for (int j = 0; j < SIDES; ++j) {
-			double t = j*(2*M_PI/SIDES);
-			double x = r->center[0]+r->radius*cos(t), y = r->center[1]+r->radius*sin(t);
-			for (int z = 0; z < 2; ++z) for (int k = 0; k < 3; ++k)
-				points[z][j][k] = x*r->frame[0][k]+y*r->frame[1][k]+(z ? r->zmax : r->zmin)*r->frame[2][k];
-		}
-		fputs("{\nbrushDef\n{\n",f);
-		write_scaled_face(f,points[0][0],points[0][1],points[0][2],q3_matrix,shader,scale);
-		write_scaled_face(f,points[1][0],points[1][2],points[1][1],q3_matrix,shader,scale);
-		for (int j = 0; j < SIDES; ++j)
-			write_scaled_face(f,points[0][j],points[1][j],points[0][(j+1)%SIDES],q3_matrix,shader,scale);
-		fputs("}\n}\n",f);
-		++count;
+		count += sign*grid->sum[index];
 	}
 	return count;
+}
+
+static int clip_volume(const clip_region_t *r) {
+	return (r->hi[0]-r->lo[0])*(r->hi[1]-r->lo[1])*(r->hi[2]-r->lo[2]);
+}
+
+static void trim_clip(const clip_grid_t *grid, clip_region_t *r) {
+	r->filled = clip_count(grid,r);
+	if (!r->filled)
+		return;
+	for (int k = 0; k < 3; ++k) {
+		clip_region_t slice = *r;
+		slice.hi[k] = slice.lo[k]+1;
+		while (!clip_count(grid,&slice)) {
+			++r->lo[k];
+			++slice.lo[k];
+			++slice.hi[k];
+		}
+		slice = *r;
+		slice.lo[k] = slice.hi[k]-1;
+		while (!clip_count(grid,&slice)) {
+			--r->hi[k];
+			--slice.lo[k];
+			--slice.hi[k];
+		}
+	}
+}
+
+static void split_clip(const clip_grid_t *grid, const clip_region_t *r, clip_region_t pair[2]) {
+	int best_cost = INT_MAX, best_balance = INT_MAX;
+	for (int k = 0; k < 3; ++k) {
+		for (int plane = r->lo[k]+1; plane < r->hi[k]; ++plane) {
+			clip_region_t a = *r, b = *r;
+			a.hi[k] = b.lo[k] = plane;
+			trim_clip(grid,&a);
+			trim_clip(grid,&b);
+			int cost = clip_volume(&a)+clip_volume(&b);
+			int balance = abs(clip_volume(&a)-clip_volume(&b));
+			if (cost < best_cost || (cost == best_cost && balance < best_balance)) {
+				pair[0] = a;
+				pair[1] = b;
+				best_cost = cost;
+				best_balance = balance;
+			}
+		}
+	}
+}
+
+static int write_collision(FILE *f, const mc_model_t *m, double fit_scale, const char *shader, double scale) {
+	enum { MAX_GRID = 96, MAX_BRUSHES = 128 };
+	size_t nv = 0, nt = 0;
+	const mc_surface_t *source = NULL;
+	for (int i = 0; i < m->numSurfaces; ++i) {
+		const mc_surface_t *s = &m->surfaces[i];
+		if (!s->lod && s->numTris) {
+			source = s;
+			nv += s->numVerts;
+			nt += s->numTris;
+		}
+	}
+	if (!source || nv > INT_MAX || nt > INT_MAX)
+		return -1;
+	mc_surface_t combined = {0};
+	if (nt != (size_t)source->numTris) {
+		combined.numVerts = (int)nv;
+		combined.numTris = (int)nt;
+		combined.xyz = mc_malloc(3*nv*sizeof(*combined.xyz));
+		combined.indices = mc_malloc(3*nt*sizeof(*combined.indices));
+		size_t v = 0, t = 0;
+		for (int i = 0; i < m->numSurfaces; ++i) {
+			const mc_surface_t *s = &m->surfaces[i];
+			if (s->lod || !s->numTris)
+				continue;
+			memcpy(combined.xyz+3*v,s->xyz,3*(size_t)s->numVerts*sizeof(float));
+			for (size_t j = 0; j < 3*(size_t)s->numTris; ++j)
+				combined.indices[t++] = (int)v+s->indices[j];
+			v += s->numVerts;
+		}
+		source = &combined;
+	}
+	box_t bounds = surface_bounds(source,fit_scale);
+	double span = 0;
+	for (int k = 0; k < 3; ++k)
+		span = fmax(span,bounds.hi[k]-bounds.lo[k]);
+	if (!(span > 0)) {
+		free(combined.xyz);
+		free(combined.indices);
+		return 0;
+	}
+	double step = fmax(span/(MAX_GRID-2),.25);
+	clip_grid_t grid;
+	clip_region_t regions[MAX_BRUSHES] = {0};
+	int n[3];
+	size_t dense = 1, summed = 1;
+	for (int k = 0; k < 3; ++k) {
+		bounds.lo[k] -= step;
+		regions[0].hi[k] = n[k] = (int)ceil((bounds.hi[k]-bounds.lo[k])/step)+1;
+		grid.stride[k] = summed;
+		dense *= n[k];
+		summed *= n[k]+1;
+	}
+	unsigned char *cells = mc_calloc(dense,1);
+	grid.sum = mc_calloc(summed,sizeof(*grid.sum));
+	mc_map_bake *bake = mc_map_bake_create(source,fit_scale,NULL,"","textures/",0);
+	mc_map_bake_voxels(bake,bounds.lo,step,n,cells);
+	mc_map_bake_finish(bake);
+	free(combined.xyz);
+	free(combined.indices);
+	for (int z = 1; z <= n[2]; ++z) for (int y = 1; y <= n[1]; ++y) for (int x = 1; x <= n[0]; ++x) {
+		unsigned char flags = cells[(x-1)+(size_t)n[0]*((y-1)+(size_t)n[1]*(z-1))];
+		int inside = flags & 7;
+		int filled = (flags & 8) || (inside & (inside-1));
+		size_t sx = grid.stride[0], sy = grid.stride[1], sz = grid.stride[2];
+		size_t i = x*sx+y*sy+z*sz;
+		grid.sum[i] = filled+grid.sum[i-sx]+grid.sum[i-sy]+grid.sum[i-sz]-
+			grid.sum[i-sx-sy]-grid.sum[i-sx-sz]-grid.sum[i-sy-sz]+grid.sum[i-sx-sy-sz];
+	}
+	free(cells);
+
+	trim_clip(&grid,&regions[0]);
+	int filled = regions[0].filled, count = filled ? 1 : 0;
+	while (count && count < MAX_BRUSHES) {
+		int split = -1, excess = 0;
+		for (int i = 0; i < count; ++i) {
+			int volume = clip_volume(&regions[i]), empty = volume-regions[i].filled;
+			if (empty > excess && 10*empty > volume) {
+				excess = empty;
+				split = i;
+			}
+		}
+		if (split < 0)
+			break;
+		clip_region_t pair[2];
+		split_clip(&grid,&regions[split],pair);
+		regions[split] = pair[0];
+		regions[count++] = pair[1];
+	}
+	int written = 0, covered = 0, box_cells = 0;
+	for (int i = 0; i < count; ++i) {
+		const clip_region_t *r = &regions[i];
+		/* Do not turn a sparse cluster into a large invisible wall at the brush limit. */
+		if (2*r->filled < clip_volume(r))
+			continue;
+		box_t box;
+		for (int k = 0; k < 3; ++k) {
+			box.lo[k] = bounds.lo[k]+step*r->lo[k];
+			box.hi[k] = bounds.lo[k]+step*r->hi[k];
+		}
+		write_box(f,&box,-1,q3_matrix,shader,shader,scale);
+		covered += r->filled;
+		box_cells += clip_volume(r);
+		++written;
+	}
+	free(grid.sum);
+	if (filled)
+		MC_LOG("map: collision covers %.1f%% of occupied cells with %d brushes (%.3g unit cells, %.1f%% empty brush volume)\n",
+			   covered*100.0/filled,written,step*scale,box_cells ? (box_cells-covered)*100.0/box_cells : 0);
+	return written;
 }
 
 static int register_shader(const char *dir, const char *name) {
@@ -973,7 +1089,6 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, doub
 			regions[accepted++] = *r;
 		}
 		if (!rc) {
-			collision += write_collision(map,regions,accepted,hidden+9,output_scale);
 			char material[MC_MAX_QPATH];
 			int local_image = image[0] && !strncmp(s->texture,prefix,len) && s->texture[len] == '/';
 			if (local_image) {
@@ -994,6 +1109,11 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, doub
 			}
 		}
 		mc_map_bake_finish(bake);
+	}
+	if (!rc) {
+		collision = write_collision(map,m,fit_scale,hidden+9,output_scale);
+		if (collision < 0)
+			rc = -1;
 	}
 	fputs("}\n",map);
 	if (brushes || collision) {

@@ -83,7 +83,9 @@ modelconverter convert forklift.glb wop/maps/forklift.map --scale 80 --decimate 
 
 The exporter fits brushes and editable quadratic patches to the first
 pose and base LOD. It bakes their textures from the original mesh and
-saves geometry outside the fitted regions as reduced ASE detail. Keep
+saves geometry outside the fitted regions as reduced ASE detail. The
+collision brushes approximate a sampled volume of the original mesh
+with a fixed brush budget. Keep
 the generated models, textures and shaders in the same game data root
 as the MAP.
 

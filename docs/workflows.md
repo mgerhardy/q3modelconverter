@@ -61,8 +61,10 @@ Open the MAP in NetRadiant and keep the generated `models/`, `textures/`
 and `scripts/` directories alongside `maps/` in the same game data root.
 The export fits axis-aligned planes, roundovers and cylinders in the first
 pose, projects the original base-color texture onto them and keeps the
-rest as an ASE model. It uses simple collision brushes for supported
-solid regions. Thin features can remain visual detail.
+rest as an ASE model. It samples the original mesh from three directions
+and approximates the resulting volume with solid collision brushes.
+Openings larger than the sampling resolution can remain passable. Very
+thin features can remain visual detail.
 
 The preview uses NetRadiant q3map2. Set `--q3map2 /path/to/q3map2` if it is
 outside `PATH`. Open the resulting GLB in a viewer such as F3D.

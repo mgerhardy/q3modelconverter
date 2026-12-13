@@ -219,6 +219,92 @@ int mc_map_bake_probe(const mc_map_bake *bake, const double point[3], const doub
 	return 1;
 }
 
+typedef struct {
+	double *hits;
+	size_t count, capacity;
+	int axis, u, v;
+	double x, y;
+} column_t;
+
+static void column_hits(const mc_map_bake *bake, int index, column_t *col) {
+	const bake_node_t *node = &bake->nodes[index];
+	const int u = col->u, v = col->v;
+	if (col->x < node->low[u] || col->x > node->high[u] ||
+		col->y < node->low[v] || col->y > node->high[v])
+		return;
+	if (!node->count) {
+		column_hits(bake,index+1,col);
+		column_hits(bake,node->right,col);
+		return;
+	}
+	for (int i = 0; i < node->count; ++i) {
+		const bake_triangle_t *tri = &bake->triangles[node->first+i];
+		if (col->x < tri->low[u] || col->x > tri->high[u] || col->y < tri->low[v] || col->y > tri->high[v])
+			continue;
+		const int *corners = bake->source->indices+3*(size_t)tri->face;
+		const float *a = bake->points[corners[0]], *b = bake->points[corners[1]], *c = bake->points[corners[2]];
+		double bu = (double)b[u]-a[u], bv = (double)b[v]-a[v];
+		double cu = (double)c[u]-a[u], cv = (double)c[v]-a[v];
+		double det = bu*cv-bv*cu;
+		if (fabs(det) < 1e-14)
+			continue;
+		double x = col->x-a[u], y = col->y-a[v];
+		double s = (x*cv-y*cu)/det, t = (bu*y-bv*x)/det;
+		if (s < -1e-7 || t < -1e-7 || s+t > 1+1e-7)
+			continue;
+		if (col->count == col->capacity) {
+			col->capacity = col->capacity ? 2*col->capacity : 64;
+			col->hits = mc_realloc(col->hits,col->capacity*sizeof(*col->hits));
+		}
+		int k = col->axis;
+		col->hits[col->count++] = a[k]+s*((double)b[k]-a[k])+t*((double)c[k]-a[k]);
+	}
+}
+
+static int compare_hit(const void *p, const void *q) {
+	double a = *(const double *)p, b = *(const double *)q;
+	return (a > b)-(a < b);
+}
+
+void mc_map_bake_voxels(const mc_map_bake *bake, const double origin[3], double step,
+					   const int size[3], unsigned char *cells) {
+	const size_t stride[3] = {1,(size_t)size[0],(size_t)size[0]*size[1]};
+	column_t col = {0};
+	for (int axis = 0; axis < 3; ++axis) {
+		col.axis = axis;
+		int u = col.u = (axis+1)%3, v = col.v = (axis+2)%3;
+		for (int j = 0; j < size[v]; ++j) for (int i = 0; i < size[u]; ++i) {
+			col.x = origin[u]+(i+.487)*step;
+			col.y = origin[v]+(j+.513)*step;
+			col.count = 0;
+			column_hits(bake,0,&col);
+			if (!col.count)
+				continue;
+			qsort(col.hits,col.count,sizeof(*col.hits),compare_hit);
+			size_t unique = 1;
+			for (size_t h = 1; h < col.count; ++h)
+				if (col.hits[h]-col.hits[unique-1] > step*1e-5)
+					col.hits[unique++] = col.hits[h];
+			unsigned char *column = cells+i*stride[u]+j*stride[v];
+			for (size_t h = 0; h < unique; ++h) {
+				int k = (int)floor((col.hits[h]-origin[axis])/step);
+				if (k >= 0 && k < size[axis])
+					column[k*stride[axis]] |= 8;
+			}
+			/* Open columns still vote for their observed surface cells. */
+			if (unique%2)
+				continue;
+			for (size_t h = 0; h < unique; h += 2) {
+				int lo = (int)ceil((col.hits[h]-origin[axis])/step-.5);
+				int hi = (int)ceil((col.hits[h+1]-origin[axis])/step-.5);
+				for (int k = lo < 0 ? 0 : lo; k < hi && k < size[axis]; ++k)
+					column[k*stride[axis]] |= 1u<<axis;
+			}
+		}
+	}
+	free(col.hits);
+}
+
 static int write_page(mc_map_bake *bake) {
 	if (!bake->tile)
 		return 0;

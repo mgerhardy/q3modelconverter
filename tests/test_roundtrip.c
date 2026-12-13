@@ -10,6 +10,7 @@ success, non-zero on any mismatch.
 */
 
 #include "../src/mc_common.h"
+#include "../src/mc_map_local.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -747,6 +748,31 @@ static int test_md3_budget(const char *path) {
 	return 0;
 }
 
+static int test_collision_columns(const mc_model_t *cube) {
+	const mc_surface_t *s = &cube->surfaces[0];
+	mc_surface_t shells = {0};
+	mc_surface_alloc(&shells,2*s->numVerts,2*s->numTris,1);
+	for (int part = 0; part < 2; ++part) {
+		for (int v = 0; v < s->numVerts; ++v) {
+			float *dst = shells.xyz+3*(part*s->numVerts+v);
+			memcpy(dst,s->xyz+3*v,3*sizeof(float));
+			dst[0] += part ? 3 : -3;
+		}
+		for (int i = 0; i < 3*s->numTris; ++i)
+			shells.indices[3*part*s->numTris+i] = part*s->numVerts+s->indices[i];
+	}
+	enum { X = 20, Y = 8, Z = 8 };
+	unsigned char cells[X*Y*Z] = {0};
+	mc_map_bake *bake = mc_map_bake_create(&shells,1,NULL,"","textures/",0);
+	mc_map_bake_voxels(bake,(double[3]){-5,-2,-2},.5,(int[3]){X,Y,Z},cells);
+	mc_map_bake_finish(bake);
+	free(shells.xyz); free(shells.normal); free(shells.st); free(shells.indices);
+	const int middle = X*(4+Y*4);
+	CHECK((cells[middle+4]&7) == 7 && (cells[middle+16]&7) == 7, "closed shells must vote solid on all axes");
+	CHECK(!cells[middle+10], "a gap between separate shells must stay open");
+	return 0;
+}
+
 static int test_t_junction(void) {
 	mc_model_t m;
 	mc_model_init(&m);
@@ -785,6 +811,7 @@ int main(int argc, char **argv) {
 
 	int rc = 0;
 	rc |= test_t_junction();
+	rc |= test_collision_columns(&cube);
 	snprintf(path, sizeof(path), "%s/cube.md3", tmp);
 	rc |= round_trip("md3 ", path, mc_save_md3, mc_load_md3, &cube);
 	snprintf(path, sizeof(path), "%s/cube.iqm", tmp);
