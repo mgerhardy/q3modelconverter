@@ -596,6 +596,11 @@ static int emit_map_texture(const cgltf_image *image, size_t index, const char *
 	emit_texture(image, dest, gltf_dir, file, sizeof(file), stem);
 	if (!file[0])
 		return -1;
+	char path[MC_MAX_PATH];
+	mc_join_path(path, sizeof(path), dest, file);
+	/* An 8192² texture needs 256 MiB in the Q3 renderer's zone before mipmapping. */
+	if (mc_image_limit_size(path, 4096) != 0)
+		return -1;
 	mc_join_path(out->texture, sizeof(out->texture), prefix, file);
 	mc_strip_extension(file);
 	mc_join_path(out->shader, sizeof(out->shader), prefix, file);

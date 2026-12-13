@@ -60,6 +60,65 @@ static void blob_write(void *ctx, void *data, int size) {
 	b->size += (size_t)size;
 }
 
+int mc_image_limit_size(const char *path, int max_dimension) {
+	const char *ext = strrchr(path, '.');
+	if (!ext || (strcmp(ext, ".jpg") && strcmp(ext, ".png") && strcmp(ext, ".tga")))
+		return 0;
+	int w, h, comp;
+	if (max_dimension < 1)
+		return -1;
+	if (!stbi_info(path, &w, &h, &comp))
+		return 0;
+	int longest = w > h ? w : h;
+	if (longest <= max_dimension)
+		return 0;
+
+	unsigned char *src = stbi_load(path, &w, &h, &comp, 0);
+	if (!src)
+		return -1;
+	int width = (int)((int64_t)w * max_dimension / longest);
+	int height = (int)((int64_t)h * max_dimension / longest);
+	if (width < 1)
+		width = 1;
+	if (height < 1)
+		height = 1;
+	unsigned char *dst = mc_malloc((size_t)width * height * comp);
+	for (int y = 0; y < height; ++y) {
+		int y0 = (int)((int64_t)y * h / height);
+		int y1 = (int)((int64_t)(y + 1) * h / height);
+		for (int x = 0; x < width; ++x) {
+			int x0 = (int)((int64_t)x * w / width);
+			int x1 = (int)((int64_t)(x + 1) * w / width);
+			uint64_t sum[4] = {0};
+			uint64_t count = (uint64_t)(x1 - x0) * (y1 - y0);
+			for (int sy = y0; sy < y1; ++sy) {
+				const unsigned char *pixel = src + ((size_t)sy * w + x0) * comp;
+				for (int sx = x0; sx < x1; ++sx, pixel += comp)
+					for (int c = 0; c < comp; ++c)
+						sum[c] += pixel[c];
+			}
+			for (int c = 0; c < comp; ++c)
+				dst[((size_t)y * width + x) * comp + c] = (unsigned char)((sum[c] + count / 2) / count);
+		}
+	}
+	stbi_image_free(src);
+
+	mc_blob_t blob = {0};
+	int encoded;
+	if (!strcmp(ext, ".jpg"))
+		encoded = stbi_write_jpg_to_func(blob_write, &blob, width, height, comp, dst, 92);
+	else if (!strcmp(ext, ".tga"))
+		encoded = stbi_write_tga_to_func(blob_write, &blob, width, height, comp, dst);
+	else
+		encoded = stbi_write_png_to_func(blob_write, &blob, width, height, comp, dst, width * comp);
+	free(dst);
+	int result = encoded ? mc_write_file(path, blob.data, blob.size) : -1;
+	free(blob.data);
+	if (result == 0)
+		MC_LOG("image: resized '%s' from %dx%d to %dx%d\n", path, w, h, width, height);
+	return result;
+}
+
 unsigned char *mc_image_to_png(const unsigned char *src, size_t src_size, size_t *out_size) {
 	int w = 0, h = 0, comp = 0;
 	unsigned char *pixels = stbi_load_from_memory(src, (int)src_size, &w, &h, &comp, 0);

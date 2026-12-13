@@ -528,6 +528,7 @@ void mc_q3shader_add_search_path(const char *dir);
 unsigned char *mc_image_to_png(const unsigned char *src, size_t src_size, size_t *out_size);
 unsigned char *mc_image_read_rgb(const char *path, int *width, int *height);
 int mc_image_write_rgb(const char *path, const unsigned char *rgb, int width, int height);
+int mc_image_limit_size(const char *path, int max_dimension);
 int mc_find_texture_file(const char *path, const char *const *roots, char *resolved, size_t size);
 unsigned char *mc_image_make_missing_placeholder(size_t *out_size);
 

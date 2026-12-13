@@ -85,7 +85,8 @@ The exporter fits brushes and editable quadratic patches to the first
 pose and base LOD. It bakes their textures from the original mesh and
 saves geometry outside the fitted regions as reduced ASE detail. The
 collision brushes approximate a sampled volume of the original mesh
-with a fixed brush budget. Keep
+with a fixed brush budget. Thin floors and steep walls can get fitted
+collision prisms where the volume brushes leave gaps. Keep
 the generated models, textures and shaders in the same game data root
 as the MAP.
 
@@ -106,7 +107,8 @@ to `maps/`. Otherwise it is created next to the output file.
 When a base-color image can be resolved, the exporter reprojects it
 onto the fitted regions and writes PNG atlases. Existing materials under
 `textures/` can be referenced directly. The output is static and uses
-base color only.
+base color only. Extracted PNG, JPEG and TGA textures are limited to
+4096 pixels per side for the game renderer.
 
 ## Examples
 

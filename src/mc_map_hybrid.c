@@ -846,25 +846,32 @@ static void split_clip(const clip_grid_t *grid, const clip_region_t *r, clip_reg
 }
 
 typedef struct {
-	double p[3];
+	double p[3], slope[2];
 	unsigned char state;
 	int unsupported;
 } support_sample_t;
 
+enum { MIN_SHEET_SAMPLES = 24 };
+
 static int clip_has_support(const clip_region_t *regions, int count, const double origin[3],
-							double step, int x, int y, double z) {
-	double h = (z-origin[2])/step;
+							double step, const double hit[3], int axis) {
+	double cell[3];
+	for (int k = 0; k < 3; ++k)
+		cell[k] = (hit[k]-origin[k])/step;
 	for (int i = 0; i < count; ++i) {
 		const clip_region_t *r = &regions[i];
-		if (2*r->filled >= clip_volume(r) && x >= r->lo[0] && x < r->hi[0] &&
-			y >= r->lo[1] && y < r->hi[1] && h >= r->lo[2]-.1 && h <= r->hi[2]+.35)
+		int contains = 2*r->filled >= clip_volume(r);
+		for (int k = 0; k < 3; ++k)
+			contains = contains && cell[k] >= r->lo[k]-(k == axis ? .1 : 0) &&
+					   cell[k] < r->hi[k]+(k == axis ? .35 : 0);
+		if (contains)
 			return 1;
 	}
 	return 0;
 }
 
 static int write_support(FILE *f, const support_sample_t *sample, const int *group, int total,
-						 double step, const char *shader, double scale) {
+						 double step, int axis, const char *shader, double scale) {
 	enum { SIDES = 12 };
 	double center[3] = {0};
 	for (int i = 0; i < total; ++i)
@@ -891,7 +898,7 @@ static int write_support(FILE *f, const support_sample_t *sample, const int *gro
 	if (det <= 1e-10)
 		return 0;
 	double sx = (xz*yy-yz*xy)/det, sy = (yz*xx-xz*xy)/det;
-	if (sx*sx+sy*sy > .95)
+	if (sx*sx+sy*sy > (axis == 2 ? .95 : 2.0))
 		return 0;
 	int flat = 0;
 	for (int i = 0; i < total; ++i) {
@@ -908,7 +915,7 @@ static int write_support(FILE *f, const support_sample_t *sample, const int *gro
 	for (int i = 0; i < SIDES; ++i) {
 		double next[SIDES+4][2];
 		int vertices = 0;
-		double boundary = limit[i]+step*.25;
+		double boundary = limit[i]+step*(axis == 2 ? .25 : .55);
 		for (int j = 0; j < n; ++j) {
 			const double *a = ring[j], *b = ring[(j+1)%n];
 			double da = a[0]*normal[i][0]+a[1]*normal[i][1]-boundary;
@@ -937,11 +944,13 @@ static int write_support(FILE *f, const support_sample_t *sample, const int *gro
 	if (total*step*step < .38*area)
 		return 0;
 	double bottom[SIDES+4][3], top[SIDES+4][3];
+	int u = (axis+1)%3, v = (axis+2)%3;
 	for (int i = 0; i < n; ++i) {
-		top[i][0] = bottom[i][0] = center[0]+ring[i][0];
-		top[i][1] = bottom[i][1] = center[1]+ring[i][1];
-		top[i][2] = center[2]+sx*ring[i][0]+sy*ring[i][1]-.12*step;
-		bottom[i][2] = top[i][2]-fmax(.4*step,1/scale);
+		top[i][u] = bottom[i][u] = center[0]+ring[i][0];
+		top[i][v] = bottom[i][v] = center[1]+ring[i][1];
+		double z = center[2]+sx*ring[i][0]+sy*ring[i][1];
+		top[i][axis] = z+(axis == 2 ? -.12 : .55)*step;
+		bottom[i][axis] = axis == 2 ? top[i][axis]-fmax(.4*step,1/scale) : z-fmax(.55*step,1/scale);
 	}
 	int far = 1, wide = 2;
 	for (int i = 2; i < n; ++i)
@@ -973,48 +982,130 @@ static int write_support(FILE *f, const support_sample_t *sample, const int *gro
 	return 1;
 }
 
+static int write_wall_section(FILE *f, const support_sample_t *sample, int *group, int total,
+							  double step, int axis, const char *shader, double scale, int budget) {
+	if (!budget || total < MIN_SHEET_SAMPLES)
+		return 0;
+	int unsupported = 0;
+	for (int i = 0; i < total; ++i)
+		unsupported += sample[group[i]].unsupported;
+	if (unsupported < 8 || 4*unsupported < total)
+		return 0;
+	if (write_support(f,sample,group,total,step,axis,shader,scale))
+		return 1;
+	if (total < 2*MIN_SHEET_SAMPLES)
+		return 0;
+
+	/* A folded or concave sheet can need multiple prisms to follow its surface. */
+	double lo[2] = {HUGE_VAL,HUGE_VAL}, hi[2] = {-HUGE_VAL,-HUGE_VAL};
+	for (int i = 0; i < total; ++i) {
+		for (int k = 0; k < 2; ++k) {
+			lo[k] = fmin(lo[k],sample[group[i]].p[k]);
+			hi[k] = fmax(hi[k],sample[group[i]].p[k]);
+		}
+	}
+	int along = hi[1]-lo[1] > hi[0]-lo[0];
+	double mid = (lo[along]+hi[along])*.5;
+	int split = 0;
+	for (int i = 0; i < total; ++i) {
+		if (sample[group[i]].p[along] < mid) {
+			int index = group[split];
+			group[split++] = group[i];
+			group[i] = index;
+		}
+	}
+	if (!split || split == total)
+		return 0;
+	int written = write_wall_section(f,sample,group,split,step,axis,shader,scale,budget);
+	return written+write_wall_section(f,sample,group+split,total-split,step,axis,shader,scale,budget-written);
+}
+
+typedef struct {
+	int offset, count;
+} sheet_t;
+
+static int largest_sheet_first(const void *a, const void *b) {
+	const sheet_t *left = a, *right = b;
+	int diff = right->count-left->count;
+	return diff ? diff : left->offset-right->offset;
+}
+
 static int write_thin_supports(FILE *f, const mc_map_bake *bake, const clip_region_t *regions, int count,
-							   const double origin[3], double step, const int n[3], const char *shader, double scale) {
-	enum { SUPPORT_LIMIT = 8, MIN_SUPPORT_CELLS = 24 };
-	int samples = n[0]*n[1];
+							   const double origin[3], double step, const int n[3], int axis, int sign,
+							   const char *shader, double scale) {
+	int u = (axis+1)%3, v = (axis+2)%3;
+	int width = n[u], height = n[v], samples = width*height;
+	int limit = axis == 2 ? 8 : 6;
 	support_sample_t *sample = mc_calloc((size_t)samples,sizeof(*sample));
-	int *group = mc_malloc((size_t)samples*sizeof(*group));
-	const double up[3] = {0,0,1};
-	double height = n[2]*step;
-	/* shortcut: recover the topmost exposed sheet per column, sample multiple hits for stacked thin platforms. */
-	for (int y = 0; y < n[1]; ++y) for (int x = 0; x < n[0]; ++x) {
-		support_sample_t *p = &sample[y*n[0]+x];
-		double start[3] = {origin[0]+(x+.5)*step,origin[1]+(y+.5)*step,origin[2]+height};
-		double normal[3];
-		if (mc_map_bake_probe(bake,start,up,height,p->p,normal,NULL) && normal[2] >= .7) {
+	int *groups = mc_malloc((size_t)samples*sizeof(*groups));
+	sheet_t *sheets = axis == 2 ? NULL : mc_malloc((size_t)(samples/MIN_SHEET_SAMPLES)*sizeof(*sheets));
+	double direction[3] = {0};
+	direction[axis] = sign;
+	double depth = n[axis]*step;
+	/* shortcut: use the first exposed sheet per column, sample multiple hits for nested sheets. */
+	for (int y = 0; y < height; ++y) for (int x = 0; x < width; ++x) {
+		support_sample_t *p = &sample[y*width+x];
+		double start[3], hit[3], normal[3];
+		start[u] = origin[u]+(x+.5)*step;
+		start[v] = origin[v]+(y+.5)*step;
+		start[axis] = origin[axis]+(sign > 0 ? depth : 0);
+		if (mc_map_bake_probe(bake,start,direction,depth,hit,normal,NULL) &&
+			normal[axis]*sign >= (axis == 2 ? .7 : .57)) {
 			p->state = 1;
-			p->unsupported = !clip_has_support(regions,count,origin,step,x,y,p->p[2]);
+			p->unsupported = !clip_has_support(regions,count,origin,step,hit,axis);
+			p->p[0] = hit[u];
+			p->p[1] = hit[v];
+			p->p[2] = hit[axis];
+			p->slope[0] = -normal[u]/normal[axis];
+			p->slope[1] = -normal[v]/normal[axis];
 		}
 	}
 
-	int written = 0;
-	for (int i = 0; i < samples && written < SUPPORT_LIMIT; ++i) {
+	int written = 0, offset = 0, sheet_count = 0;
+	for (int i = 0; i < samples && written < limit; ++i) {
 		if (sample[i].state != 1)
 			continue;
 		int total = 1, unsupported = 0;
+		int *group = groups+offset;
 		group[0] = i;
 		sample[i].state = 2;
 		for (int j = 0; j < total; ++j) {
-			int p = group[j], x = p%n[0], y = p/n[0];
+			int p = group[j], x = p%width, y = p/width;
 			unsupported += sample[p].unsupported;
-			int neighbors[] = {x ? p-1 : -1,x+1<n[0] ? p+1 : -1,y ? p-n[0] : -1,y+1<n[1] ? p+n[0] : -1};
+			int neighbors[] = {x ? p-1 : -1,x+1<width ? p+1 : -1,y ? p-width : -1,y+1<height ? p+width : -1};
 			for (int k = 0; k < 4; ++k) {
 				int q = neighbors[k];
-				if (q >= 0 && sample[q].state == 1 && fabs(sample[q].p[2]-sample[p].p[2]) <= .9*step) {
+				if (q < 0 || sample[q].state != 1)
+					continue;
+				double dz = sample[q].p[2]-sample[p].p[2];
+				if (axis != 2) {
+					int along = k/2;
+					double prediction = .5*(sample[p].slope[along]+sample[q].slope[along]);
+					dz -= (k%2 ? step : -step)*prediction;
+				}
+				if (fabs(dz) <= .9*step) {
 					group[total++] = q;
 					sample[q].state = 2;
 				}
 			}
 		}
-		if (total >= MIN_SUPPORT_CELLS && unsupported >= 8 && 4*unsupported >= total)
-			written += write_support(f,sample,group,total,step,shader,scale);
+		if (total < MIN_SHEET_SAMPLES || unsupported < 8 || 4*unsupported < total)
+			continue;
+		if (axis == 2) {
+			written += write_support(f,sample,group,total,step,axis,shader,scale);
+		} else {
+			sheets[sheet_count++] = (sheet_t){offset,total};
+			offset += total;
+		}
 	}
-	free(group);
+	if (sheets) {
+		qsort(sheets,(size_t)sheet_count,sizeof(*sheets),largest_sheet_first);
+		for (int i = 0; i < sheet_count && written < limit; ++i)
+			written += write_wall_section(f,sample,groups+sheets[i].offset,sheets[i].count,
+										  step,axis,shader,scale,limit-written);
+	}
+	free(sheets);
+	free(groups);
 	free(sample);
 	return written;
 }
@@ -1121,17 +1212,23 @@ static int write_collision(FILE *f, const mc_model_t *m, double fit_scale, const
 		box_cells += clip_volume(r);
 		++written;
 	}
-	int supports = write_thin_supports(f,bake,regions,count,bounds.lo,step,n,shader,scale);
+	int supports = write_thin_supports(f,bake,regions,count,bounds.lo,step,n,2,1,shader,scale);
+	int walls = 0;
+	for (int axis = 0; axis < 2; ++axis)
+		for (int sign = -1; sign <= 1; sign += 2)
+			walls += write_thin_supports(f,bake,regions,count,bounds.lo,step,n,axis,sign,shader,scale);
 	mc_map_bake_finish(bake);
 	free(combined.xyz);
 	free(combined.indices);
 	free(grid.sum);
 	if (supports)
 		MC_LOG("map: added %d thin walkable supports\n",supports);
+	if (walls)
+		MC_LOG("map: added %d thin wall clips\n",walls);
 	if (filled)
 		MC_LOG("map: collision covers %.1f%% of occupied cells with %d brushes (%.3g unit cells, %.1f%% empty brush volume)\n",
 			   covered*100.0/filled,written,step*scale,box_cells ? (box_cells-covered)*100.0/box_cells : 0);
-	return written+supports;
+	return written+supports+walls;
 }
 
 static int register_shader(const char *dir, const char *name) {

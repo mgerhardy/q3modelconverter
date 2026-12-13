@@ -656,6 +656,21 @@ static int test_map_export(const char *path) {
 	return 0;
 }
 
+static int test_texture_size_limit(const char *path) {
+	unsigned char rgb[8 * 4 * 3];
+	for (size_t i = 0; i < sizeof(rgb); ++i)
+		rgb[i] = (i / 3) % 2 ? 200 : 20;
+	CHECK(mc_image_write_rgb(path, rgb, 8, 4) == 0, "could not write resize fixture");
+	CHECK(mc_image_limit_size(path, 4) == 0, "could not resize texture");
+	int width, height;
+	unsigned char *pixels = mc_image_read_rgb(path, &width, &height);
+	CHECK(pixels && width == 4 && height == 2, "resize must preserve aspect ratio");
+	for (int i = 0; i < width * height * 3; ++i)
+		CHECK(pixels[i] == 110, "resize must average source pixels");
+	free(pixels);
+	return 0;
+}
+
 static int test_ase_winding(const char *path, const mc_model_t *cube) {
 	CHECK(mc_save_ase(path, cube) == 0, "could not save the ASE winding fixture");
 	unsigned char *text = mc_read_file(path, NULL);
@@ -773,7 +788,7 @@ static int test_collision_columns(const mc_model_t *cube) {
 	return 0;
 }
 
-static int test_thin_collision_support(const char *path) {
+static int test_thin_collision_support(const char *path, int walls) {
 	enum { SIDES = 24 };
 	mc_model_t m;
 	mc_model_init(&m);
@@ -782,18 +797,23 @@ static int test_thin_collision_support(const char *path) {
 	mc_surface_alloc(s,2*(SIDES+1),2*SIDES,1);
 	for (int disc = 0; disc < 2; ++disc) {
 		int base = disc*(SIDES+1);
-		s->xyz[3*base] = 92*disc;
+		s->xyz[3*base+walls] = 92*disc;
 		for (int i = 0; i < SIDES; ++i) {
 			double theta = i*(2*M_PI/SIDES);
 			float x = 40*cos(theta), y = 40*sin(theta);
 			float *v = s->xyz+3*(base+i+1);
-			v[0] = 92*disc+x;
-			v[1] = y;
-			v[2] = .65f*x+.1f*y;
+			v[walls] = 92*disc+x;
+			v[walls+1] = y;
+			v[(walls+2)%3] = .65f*x+.1f*y;
 			int *tri = s->indices+3*(disc*SIDES+i);
 			tri[0] = base;
 			tri[1] = base+(i+1)%SIDES+1;
 			tri[2] = base+i+1;
+			if (walls && disc) {
+				int swap = tri[1];
+				tri[1] = tri[2];
+				tri[2] = swap;
+			}
 		}
 	}
 	int result = mc_save_hybrid_map(path,&m,1,1,1,NULL);
@@ -813,7 +833,7 @@ static int test_thin_collision_support(const char *path) {
 		p = end+1;
 	}
 	free(data);
-	CHECK(prisms == 2,"two broad tilted discs must get one support brush each");
+	CHECK(prisms == 2,"two broad tilted sheets must get one clip brush each");
 	return 0;
 }
 
@@ -886,7 +906,9 @@ int main(int argc, char **argv) {
 	rc |= test_seam_decimation();
 	rc |= test_collision_columns(&cube);
 	snprintf(path, sizeof(path), "%s/thin_support.map", tmp);
-	rc |= test_thin_collision_support(path);
+	rc |= test_thin_collision_support(path,0);
+	snprintf(path, sizeof(path), "%s/thin_walls.map", tmp);
+	rc |= test_thin_collision_support(path,1);
 	snprintf(path, sizeof(path), "%s/cube.md3", tmp);
 	rc |= round_trip("md3 ", path, mc_save_md3, mc_load_md3, &cube);
 	snprintf(path, sizeof(path), "%s/cube.iqm", tmp);
@@ -907,6 +929,8 @@ int main(int argc, char **argv) {
 	rc |= round_trip_tris("3ds ", path, mc_save_3ds, mc_load_3ds, &cube);
 	snprintf(path, sizeof(path), "%s/isolated_faces.map", tmp);
 	rc |= test_map_export(path);
+	snprintf(path, sizeof(path), "%s/resize.png", tmp);
+	rc |= test_texture_size_limit(path);
 	snprintf(path, sizeof(path), "%s/hybrid_cube.map", tmp);
 	rc |= test_hybrid_map(path, &cube);
 	snprintf(path, sizeof(path), "%s/renderer_budget.md3", tmp);
