@@ -1330,8 +1330,8 @@ int mc_save_gltf(const char *path, const mc_model_t *m, int as_glb, const char *
 	root->name = dup_str("root");
 	/* Q3 uses +Z up while glTF uses +Y up.  Apply a -90deg rotation
 	   around the X axis on the root so the model stands upright in
-	   Blender, three.js, gltfpack, etc.  The reader undoes this when
-	   it sees the same matrix. */
+	   Blender, three.js, gltfpack, etc. This cancels the reader's
+	   world-to-Q3 basis conversion on round-trip. */
 	root->has_matrix = 1;
 	const float zup_to_yup[16] = {
 		1, 0,  0, 0,

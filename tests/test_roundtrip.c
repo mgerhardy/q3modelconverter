@@ -16,6 +16,8 @@ success, non-zero on any mismatch.
 #include <string.h>
 #include <math.h>
 
+#include "surface_error.h"
+
 #define CHECK(cond, msg) do { if (!(cond)) { \
 	fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, msg); \
 	return 1; \
@@ -61,20 +63,18 @@ static void make_cube(mc_model_t *m) {
 	mc_compute_bounds(s->xyz, 8, m->frames[0].bounds[0], m->frames[0].bounds[1], &m->frames[0].radius);
 }
 
-/* Two-frame animated cube + one tag, used to verify vertex morph and tag
-   round-trips. Frame 0 is the unit cube; frame 1 is a uniformly scaled
-   2x cube. Tag rotates 30deg around Z between the two frames. */
+/* Use different Y and Z motion so an axis swap is visible in the morph and tag. */
 static void make_animated_cube(mc_model_t *m) {
 	make_cube(m);
 	/* Add a second frame: re-alloc surface to numFrames=2, then write
-	   a scaled copy of frame 0. */
+	   a stretched copy of frame 0. */
 	mc_surface_t *s = &m->surfaces[0];
 	float *xyz2 = (float *)mc_malloc(sizeof(float) * 8 * 3 * 2);
 	float *nrm2 = (float *)mc_malloc(sizeof(float) * 8 * 3 * 2);
 	memcpy(xyz2, s->xyz, sizeof(float) * 8 * 3);
 	memcpy(nrm2, s->normal, sizeof(float) * 8 * 3);
 	for (int i = 0; i < 8 * 3; ++i)
-		xyz2[8 * 3 + i] = s->xyz[i] * 2.0f;
+		xyz2[8 * 3 + i] = s->xyz[i] * (2.0f + i % 3);
 	memcpy(nrm2 + 8 * 3, s->normal, sizeof(float) * 8 * 3);
 	free(s->xyz);
 	free(s->normal);
@@ -86,15 +86,19 @@ static void make_animated_cube(mc_model_t *m) {
 	/* Add a tag with per-frame TRS. */
 	mc_tag_t *t0 = mc_model_add_tag_slot(m, m->numFrames);
 	mc_q_strncpy(t0->name, "tag_test", sizeof(t0->name));
-	t0->origin[0] = 1.0f; t0->origin[1] = 0.0f; t0->origin[2] = 0.0f;
+	t0->origin[0] = 1.0f; t0->origin[1] = 2.0f; t0->origin[2] = 3.0f;
 	t0->axis[0][0] = 1; t0->axis[1][1] = 1; t0->axis[2][2] = 1;
 	mc_tag_t *t1 = &m->tags[1 * m->numTags + 0];
 	mc_q_strncpy(t1->name, "tag_test", sizeof(t1->name));
-	t1->origin[0] = 2.0f; t1->origin[1] = 0.0f; t1->origin[2] = 0.0f;
+	t1->origin[0] = 2.0f; t1->origin[1] = 4.0f; t1->origin[2] = 6.0f;
 	const float c = 0.8660254f, sn = 0.5f; /* 30 deg around Z */
 	t1->axis[0][0] = c;  t1->axis[0][1] = sn; t1->axis[0][2] = 0;
 	t1->axis[1][0] = -sn; t1->axis[1][1] = c; t1->axis[1][2] = 0;
 	t1->axis[2][0] = 0;  t1->axis[2][1] = 0;  t1->axis[2][2] = 1;
+	mc_animation_t *anim = mc_model_add_animation(m);
+	mc_q_strncpy(anim->name, "stretch", sizeof(anim->name));
+	anim->numFrames = m->numFrames;
+	anim->fps = 15.0f;
 }
 
 /* Skinned cube: same geometry, but every vertex is rigidly bound to a
@@ -242,6 +246,38 @@ static int gltf_load(const char *path, mc_model_t *out) {
 	return mc_load_gltf(path, out, 15.0f);
 }
 
+static int test_gltf_axes(const char *path) {
+	/* A third-party Y-up triangle and normal under a translated parent. */
+	const char fixture[] =
+		"{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],"
+		"\"nodes\":[{\"translation\":[2,3,4],\"children\":[1]},{\"mesh\":0}],"
+		"\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1}}]}],"
+		"\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\","
+		"\"min\":[1,2,3],\"max\":[4,7,3]},"
+		"{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}],"
+		"\"bufferViews\":[{\"buffer\":0,\"byteLength\":36},"
+		"{\"buffer\":0,\"byteOffset\":36,\"byteLength\":36}],"
+		"\"buffers\":[{\"byteLength\":72,\"uri\":\"data:application/octet-stream;base64,"
+		"AACAPwAAAEAAAEBAAACAQAAAAEAAAEBAAACAPwAA4EAAAEBAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/\"}]}";
+	CHECK(mc_write_file(path, fixture, sizeof(fixture) - 1) == 0, "could not write Y-up glTF fixture");
+	const float xyz[] = {3,-7,5, 6,-7,5, 3,-7,10};
+	for (int for_map = 0; for_map < 2; ++for_map) {
+		mc_model_t dst;
+		mc_model_init(&dst);
+		int rc = for_map ? mc_load_gltf_for_map(path, &dst, 15.0f, path) : gltf_load(path, &dst);
+		CHECK(rc == 0 && dst.numSurfaces == 1, "could not load Y-up glTF fixture");
+		const mc_surface_t *s = &dst.surfaces[0];
+		CHECK(s->numVerts == 3 && s->numTris == 1, "wrong glTF fixture geometry");
+		for (int i = 0; i < 9; ++i)
+			CHECK(s->xyz[i] == xyz[i], "glTF world position must be converted to Z-up");
+		for (int i = 0; i < 3; ++i)
+			CHECK(s->normal[3*i] == 0 && s->normal[3*i+1] == -1 && s->normal[3*i+2] == 0,
+				  "glTF normal must be converted to Z-up");
+		mc_model_free(&dst);
+	}
+	return 0;
+}
+
 static int round_trip(const char *label, const char *path,
 					  saver_fn save, loader_fn load,
 					  const mc_model_t *src) {
@@ -320,14 +356,26 @@ static int round_trip_anim(const char *label, const char *path,
 			}
 		}
 	}
-	/* pos_tol < 0 means "skip the position check" (used for glTF morph
-	   targets where vertex de-duplication on read may reorder verts so
-	   pairwise comparison is meaningless without rebuilding the index
-	   permutation). */
-	if (pos_tol >= 0.0f && worst > pos_tol) {
+	if (worst > pos_tol) {
 		printf("FAIL worst pos delta %.5f > tol %.5f\n", worst, pos_tol);
 		rc = 1;
 		goto done;
+	}
+	for (int i = 0; i < src->numFrames * src->numTags; ++i) {
+		for (int k = 0; k < 3; ++k) {
+			if (fabsf(src->tags[i].origin[k] - dst.tags[i].origin[k]) > pos_tol) {
+				printf("FAIL tag %d origin axis %d\n", i, k);
+				rc = 1;
+				goto done;
+			}
+			for (int j = 0; j < 3; ++j) {
+				if (fabsf(src->tags[i].axis[k][j] - dst.tags[i].axis[k][j]) > pos_tol) {
+					printf("FAIL tag %d basis axis %d component %d\n", i, k, j);
+					rc = 1;
+					goto done;
+				}
+			}
+		}
 	}
 	printf("OK frames=%d tags=%d worst-pos-delta=%.5f\n",
 		dst.numFrames, dst.numTags, worst);
@@ -633,6 +681,8 @@ int main(int argc, char **argv) {
 	rc |= round_trip_tris("3ds ", path, mc_save_3ds, mc_load_3ds, &cube);
 	snprintf(path, sizeof(path), "%s/isolated_faces.map", tmp);
 	rc |= test_map_export(path);
+	snprintf(path, sizeof(path), "%s/y_up.gltf", tmp);
+	rc |= test_gltf_axes(path);
 
 	mc_model_free(&cube);
 
@@ -646,9 +696,9 @@ int main(int argc, char **argv) {
 		/* MD3 quantises positions to 1/64 unit; expand for the 2x frame */
 		0.05f);
 	snprintf(path, sizeof(path), "%s/cube_anim.glb", tmp);
-	rc |= round_trip_anim("glb ", path, glb_save, gltf_load, &acube, /* skip pos check */ -1.0f);
+	rc |= round_trip_anim("glb ", path, glb_save, gltf_load, &acube, 1e-4f);
 	snprintf(path, sizeof(path), "%s/cube_anim.gltf", tmp);
-	rc |= round_trip_anim("gltf", path, gltf_save, gltf_load, &acube, /* skip pos check */ -1.0f);
+	rc |= round_trip_anim("gltf", path, gltf_save, gltf_load, &acube, 1e-4f);
 	mc_model_free(&acube);
 
 	/* Skeletal cube: IQM and MDR should round-trip skin losslessly,
@@ -685,6 +735,7 @@ int main(int argc, char **argv) {
 	   and never produce NaN positions. */
 	{
 		printf("subdivide / decimate regression\n");
+		mc_model_t original; make_cube(&original);
 		mc_model_t s; make_cube(&s);
 		int t0 = s.surfaces[0].numTris;
 		if (mc_subdivide(&s, 1) != 0) { printf("  [subdiv] FAIL call\n"); rc = 1; }
@@ -692,6 +743,7 @@ int main(int argc, char **argv) {
 			int t1 = s.surfaces[0].numTris;
 			if (t1 != t0 * 4) { printf("  [subdiv] FAIL tris %d != %d*4\n", t1, t0); rc = 1; }
 			else printf("  [subdiv] OK %d -> %d tris\n", t0, t1);
+			rc |= check_surface_error(&original.surfaces[0], &s.surfaces[0], 0.72);
 		}
 		mc_model_free(&s);
 
@@ -710,8 +762,11 @@ int main(int argc, char **argv) {
 			}
 			if (bad) { printf("  [decim ] FAIL non-finite vertex\n"); rc = 1; }
 			if (!rc) printf("  [decim ] OK %d -> %d tris\n", td0, td1);
+			if (!bad)
+				rc |= check_surface_error(&original.surfaces[0], ss, 0.96);
 		}
 		mc_model_free(&d);
+		mc_model_free(&original);
 	}
 
 	/* Shader parser adversarial input tests. */

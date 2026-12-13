@@ -50,13 +50,35 @@ static void mat4_identity(float m[16]) {
 	m[0] = m[5] = m[10] = m[15] = 1.0f;
 }
 
+static const float yup_to_zup[16] = {
+	1, 0, 0, 0,
+	0, 0, 1, 0,
+	0,-1, 0, 0,
+	0, 0, 0, 1,
+};
+
+static void yup_to_zup_vector(float v[3]) {
+	float y = v[1];
+	v[1] = -v[2];
+	v[2] = y;
+}
+
+static void yup_to_zup_joint(float trans[3], float rot[4], float scale[3]) {
+	/* Conjugate the local TRS so both ends of each joint use the new basis. */
+	yup_to_zup_vector(trans);
+	yup_to_zup_vector(rot);
+	float y = scale[1];
+	scale[1] = scale[2];
+	scale[2] = y;
+}
+
 static void mat4_mul(const float a[16], const float b[16], float out[16]) {
 	float r[16];
 	for (int i = 0; i < 4; ++i) {
 		for (int j = 0; j < 4; ++j) {
 			float s = 0;
 			for (int k = 0; k < 4; ++k) {
-				s += a[i * 4 + k] * b[k * 4 + j];
+				s += a[k * 4 + j] * b[i * 4 + k];
 			}
 			r[i * 4 + j] = s;
 		}
@@ -289,7 +311,7 @@ static void sampler_evaluate(const cgltf_animation_sampler *samp, float time, in
    pivot transforms when reading them back into the in-memory model. */
 static int extras_get_string(const char *json, const char *key, char *out, size_t out_size);
 static void q3_compose_world(const cgltf_node *node, float out[16]) {
-	mat4_identity(out);
+	memcpy(out, yup_to_zup, sizeof(yup_to_zup));
 	const cgltf_node *chain[64];
 	int depth = 0;
 	for (const cgltf_node *n = node; n && depth < 64; n = n->parent)
@@ -1170,6 +1192,12 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 		return -1;
 	}
 
+	/* Our skin exporter stores the joint TRS and the scene-root skinned
+	   meshes in Q3 space. The exporter puts the viewer rotation above the
+	   joint hierarchy, where it also applies to the rendered skin. */
+	int q3_skin_basis = data->asset.generator &&
+		strcmp(data->asset.generator, "WoP modelconverter") == 0;
+
 	/* Pass 1: figure out how many output frames we'll need.  We honour
 	   the largest morph-target count across primitives so models written
 	   by us round-trip exactly. */
@@ -1361,6 +1389,17 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 		out->fps = fps;
 	}
 
+	if (!q3_skin_basis) {
+		for (int j = 0; j < out->numJoints; ++j) {
+			mc_joint_t *joint = &out->joints[j];
+			yup_to_zup_joint(joint->bindTrans, joint->bindRot, joint->bindScale);
+			for (int f = 0; f < out->numFrames; ++f) {
+				mc_joint_pose_t *pose = &out->jointPoses[(size_t)f * out->numJoints + j];
+				yup_to_zup_joint(pose->trans, pose->rot, pose->scale);
+			}
+		}
+	}
+
 	/* For every visible mesh primitive, create a surface holding numFrames frames. */
 	for (cgltf_size i = 0; i < data->nodes_count; ++i) {
 		const cgltf_node *node = &data->nodes[i];
@@ -1377,10 +1416,14 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 				continue;
 		}
 		float world[16];
-		if (map_path)
+		if (map_path) {
 			cgltf_node_transform_world(node, world);
-		else
+			mat4_mul(yup_to_zup, world, world);
+		} else if (node->skin && !node->parent && q3_skin_basis) {
+			cgltf_node_transform_local(node, world);
+		} else {
 			q3_compose_world(node, world);
+		}
 		int reverse_winding = map_path &&
 			world[0] * (world[5] * world[10] - world[6] * world[9]) +
 			world[1] * (world[6] * world[8] - world[4] * world[10]) +
@@ -1455,14 +1498,8 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 			/* Frame-0 positions (transformed by node world matrix). */
 			float *positions = (float *)mc_calloc((size_t)numVerts * 3, sizeof(float));
 			read_floats(posAcc, positions, 3);
-			for (int v = 0; v < numVerts; ++v) {
+			for (int v = 0; v < numVerts; ++v)
 				mat4_transform_point(world, &positions[v * 3], &s->xyz[v * 3]);
-				if (map_path) {
-					float y = s->xyz[v * 3 + 1];
-					s->xyz[v * 3 + 1] = -s->xyz[v * 3 + 2];
-					s->xyz[v * 3 + 2] = y;
-				}
-			}
 
 			/* Frame-0 normals (or default +Z). */
 			if (normAcc) {
@@ -1481,9 +1518,8 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 
 			/* Morph targets: deltas relative to frame 0 in glTF, baked into
 			   absolute positions per frame for the in-memory model.  We
-			   transform the deltas through the rotation part of the world
-			   matrix so animations stay correct after the +Y-up -> +Z-up
-			   root rotation our writer applies. */
+			   transform the deltas as directions using the same basis as
+			   the frame-0 positions. */
 			for (int t = 0; t < (int)prim->targets_count && (t + 1) < numFrames; ++t) {
 				const cgltf_morph_target *mt = &prim->targets[t];
 				const cgltf_accessor *tposAcc = NULL;
@@ -1698,10 +1734,7 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 			int ti = nodeToTag[i];
 			if (ti < 0) continue;
 			const cgltf_node *node = &data->nodes[i];
-			if (node->parent)
-				q3_compose_world(node->parent, parentWorld[ti]);
-			else
-				mat4_identity(parentWorld[ti]);
+			q3_compose_world(node->parent, parentWorld[ti]);
 		}
 
 		float fps = fps_hint > 0.0f ? fps_hint : 15.0f;
