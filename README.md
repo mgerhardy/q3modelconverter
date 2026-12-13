@@ -1,10 +1,18 @@
-# Converting Models with `modelconverter` and `gltfpack`
+# Quake 3 Model Converter
 
-This tutorial explains how to use the `modelconverter` tool that ships with
-the World of Padman source tree to move assets between modern glTF / GLB
-files and the classic Quake 3 `MD3`, `IQM` and `MDR` formats. It also shows how
-to combine `modelconverter` with [gltfpack] for a clean, optimised content
-pipeline.
+Convert glTF and GLB to Quake 3 and World of Padman assets with one command.
+
+```bash
+modelconverter convert prop.glb staging/wop/maps/prop.map
+modelconverter convert prop.glb staging/wop/models/prop.md3 --scale 64
+modelconverter --help
+```
+
+The MAP exporter writes editable geometry, collision brushes, and the
+associated ASE, textures and shaders under the same game data root.
+Static MD3 imports automatically fit the renderer's batch limits.
+See the [workflow recipes](docs/workflows.md) for MAP previews, collision
+checks and player bundles.
 
 [gltfpack]: https://github.com/zeux/meshoptimizer/blob/master/gltf/README.md
 
@@ -29,12 +37,6 @@ in both directions:
 .gltf / .glb  <------------------>  .md3 / .iqm / .mdr
                  modelconverter
 ```
-
-`gltfpack`, part of the [meshoptimizer] project, is the recommended
-preprocessing step for any glTF that is destined for an MD3 export: it
-removes unused data, quantises vertex attributes and shrinks textures so
-the resulting MD3 stays well below the engine's hard limits
-(4096 vertices and 8192 triangles per surface).
 
 [meshoptimizer]: https://github.com/zeux/meshoptimizer
 
@@ -198,43 +200,13 @@ file: upper.md3
 This is the most common path: an artist hands you a `.glb` exported from
 Blender, and you want a Quake 3 `.md3`.
 
-### 1. Optimise with `gltfpack`
-
-`gltfpack` is a one-shot optimiser. Install it with the project's release
-binaries or via `npm install -g gltfpack`. The most useful flags for our
-purposes are:
-
-| Flag | What it does |
-|------|--------------|
-| `-cc` | Compress vertex data (useful if the asset will stay glTF). |
-| `-tc` | Re-encode textures to KTX2 (skip when targeting MD3). |
-| `-si <N>` | Simplify the mesh down to N% of its original triangle count. |
-| `-noq` | **Disable quantisation.** Required when the output will be re-read by `modelconverter` because MD3 needs plain `float` POSITION/NORMAL accessors. |
-| `-tr` | Strip animation tracks unrelated to the bind pose. |
-| `-ke` | Keep extras (preserves our `q3_tag` markers). |
-
-Example - shrink to 60 % of the original triangle count and keep all
-non-mesh nodes intact:
-
 ```bash
-gltfpack -i player.glb -o player_opt.glb -si 0.6 -noq -ke
-```
-
-> **Important:** if you let `gltfpack` quantise positions (`-vp` etc.)
-> the result will be valid glTF but `modelconverter` will read garbage,
-> because MD3 itself stores 16-bit positions and we already perform the
-> per-frame quantisation. Either skip quantisation (`-noq`) or feed the
-> result back through a tool that dequantises before MD3 export.
-
-### 2. Convert to MD3
-
-```bash
-modelconverter -v -i player_opt.glb -o models/players/fatpad/upper.md3 --skin
+modelconverter convert player.glb models/players/fatpad/upper.md3 --skin
 ```
 
 What happens:
 
-- Every glTF *primitive* becomes one MD3 surface. The surface name is
+- The converter maps glTF primitives to MD3 surfaces and can split static primitives across renderer batches. The surface name is
   taken from the owning node (or the mesh name as a fallback).
 - glTF nodes whose name starts with `tag_` and that carry no mesh become
   MD3 tags. The node's local axes (forward = +X, left = +Y, up = +Z)
@@ -344,9 +316,7 @@ variant (`mdrCompFrame_t`) is decompressed transparently on read.
 
 ## Troubleshooting
 
-- **`md3: surface 'X' has too many verts (N > 4096)`** - run the source
-  asset through `gltfpack -si <ratio>` to reduce triangles, then re-run
-  `modelconverter`.
+- **`md3: surface 'X' has too many verts (N > 4096)`** - use `--decimate <ratio>` to reduce the triangle count.
 - **Textures appear as the default cyan checkerboard in-engine** - check
   the shader name printed by `--info`. It must match a `textures/...`
   path inside one of your `.pk3` / `.pk3dir` files. Materials without a

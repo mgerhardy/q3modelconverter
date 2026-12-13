@@ -1129,7 +1129,7 @@ static void extras_parse_skins(const char *json, mc_model_t *m) {
 /* Main loader                                                        */
 /* ------------------------------------------------------------------ */
 
-static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const char *map_path) {
+static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const char *map_path, const char *md3_path) {
 	cgltf_options opts = {0};
 	cgltf_data *data = NULL;
 	cgltf_result r = cgltf_parse_file(&opts, path, &data);
@@ -1143,7 +1143,7 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 		cgltf_free(data);
 		return -1;
 	}
-	if (map_path && cgltf_validate(data) != cgltf_result_success) {
+	if ((map_path || md3_path) && cgltf_validate(data) != cgltf_result_success) {
 		MC_ERR("gltf: invalid scene data\n");
 		cgltf_free(data);
 		return -1;
@@ -1440,7 +1440,9 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 
 			const cgltf_accessor *posAcc = NULL, *normAcc = NULL, *uvAcc = NULL;
 			const cgltf_accessor *jointsAcc = NULL, *weightsAcc = NULL;
-			const cgltf_texture_view *base = map_path ? base_texture(prim->material) : NULL;
+			const char *asset_path = map_path ? map_path :
+				(numFrames == 1 && !q3_skin_basis && !out->is_player_bundle && !data->skins_count ? md3_path : NULL);
+			const cgltf_texture_view *base = asset_path ? base_texture(prim->material) : NULL;
 			int uv_index = base ? base->texcoord : 0;
 			if (base && base->has_transform && base->transform.has_texcoord)
 				uv_index = base->transform.texcoord;
@@ -1483,11 +1485,11 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 			if (s->lod == 0)
 				s->lod = infer_lod_from_node(node);
 
-			resolve_material(prim->material, data, map_path ? NULL : base_dir, gltf_dir, s);
-			if (base && base->texture->image && s->lod == 0 &&
+			resolve_material(prim->material, data, asset_path ? NULL : base_dir, gltf_dir, s);
+			if (base && base->texture->image && (s->lod == 0 || !map_path) &&
 				emit_map_texture(base->texture->image, (size_t)(base->texture->image - data->images),
-								 gltf_dir, map_path, s) != 0) {
-				MC_ERR("map: could not export texture for '%s'\n", s->name);
+								 gltf_dir, asset_path, s) != 0) {
+				MC_ERR("gltf: could not export texture for '%s'\n", s->name);
 			}
 
 			int numVerts = (int)posAcc->count;
@@ -1997,9 +1999,13 @@ finish:
 }
 
 int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
-	return load_gltf(path, out, fps_hint, NULL);
+	return load_gltf(path, out, fps_hint, NULL, NULL);
 }
 
 int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path) {
-	return load_gltf(path, out, fps_hint, map_path);
+	return load_gltf(path, out, fps_hint, map_path, NULL);
+}
+
+int mc_load_gltf_for_md3(const char *path, mc_model_t *out, float fps_hint, const char *md3_path) {
+	return load_gltf(path, out, fps_hint, NULL, md3_path);
 }

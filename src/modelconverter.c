@@ -30,12 +30,23 @@ static void print_help(const char *prog) {
 	printf("modelconverter " MC_VERSION " - WoP/Quake3 model interop tool\n"
 		   "\n"
 		   "Usage: %s [options] -i <input> -o <output>\n"
+		   "       %s convert <input> <output> [options]\n"
 		   "       %s --info -i <file>\n"
 		   "       %s --validate -i <file>\n"
 		   "       %s --player -i <dir> -o <output>\n"
+		   "       %s trace <map.bsp> <x,y,z> <x,y,z> [half-x,half-y,half-z]\n"
 		   "\n"
 		   "Model formats: .gltf .glb .md3 .iqm .mdr .ase .3ds\n"
-		   "Additional output: .map (Quake 3 detail brushes)\n"
+		   "Quake 3 .map output and .map to glTF/GLB preview\n"
+		   "\n"
+		   "Examples:\n"
+		   "  modelconverter convert prop.glb wop/maps/prop.map\n"
+		   "  modelconverter convert prop.glb wop/models/prop.md3 --scale 64\n"
+		   "  modelconverter convert wop/maps/prop.map preview.glb --map-game wop --game-path /path/to/worldofpadman\n"
+		   "\n"
+		   "MAP export writes editable brushes and patches, collision brushes, and\n"
+		   "ASE details. Keep the generated models/, textures/ and scripts/ with the\n"
+		   "map in the same game data directory. MAP previews require NetRadiant q3map2.\n"
 		   "\n"
 		   "Options:\n"
 		   "  -i, --input  <path>   input model file\n"
@@ -56,8 +67,12 @@ static void print_help(const char *prog) {
 		   "                        Blender's Decimate > Collapse; UVs preserved, animation\n"
 		   "                        kept coherent across frames\n"
 		   "      --map-scale <N>   map units per input unit (glTF/GLB: 64, otherwise: 1)\n"
-		   "                        .map fits convex brushes and quadratic patches\n"
-		   "                        Use --decimate to override the fitting mesh density\n"
+		   "                        For MAP output, --decimate controls ASE detail density\n"
+		   "      --scale <N>       output units per input unit for MAP or static glTF to MD3\n"
+		   "                        Static MD3 defaults to 1 and fits Quake 3 renderer limits\n"
+		   "      --q3map2 <path>   NetRadiant compiler for MAP previews (default q3map2)\n"
+		   "      --map-game <name> q3map2 game profile for MAP previews (default quake3)\n"
+		   "      --game-path <d>  game installation containing the game's data folder\n"
 		   "      --gen-lods [N]    auto-generate N additional LOD levels (default 2; max\n"
 		   "                        MD3_MAX_LODS-1) using QEM decimation.  Non-player MD3\n"
 		   "                        output emits sibling files <name>_1.md3 / <name>_2.md3;\n"
@@ -77,7 +92,7 @@ static void print_help(const char *prog) {
 		   "  -v, --verbose         verbose progress output\n"
 		   "  -q, --quiet           suppress info/debug output (errors only)\n"
 		   "  -h, --help            this help\n",
-		   prog, prog, prog, prog);
+		   prog, prog, prog, prog, prog, prog);
 }
 
 static void print_info(const mc_model_t *m, const char *path) {
@@ -199,7 +214,33 @@ static int validate_model(const mc_model_t *m, const char *path) {
 	return issues == 0 ? 0 : 1;
 }
 
+static int parse_xyz(const char *value, double out[3]) {
+	for (int k = 0; k < 3; ++k) {
+		char *end;
+		out[k] = strtod(value,&end);
+		if (end == value || *end != (k < 2 ? ',' : '\0') || !isfinite(out[k]))
+			return -1;
+		value = end+1;
+	}
+	return 0;
+}
+
 int main(int argc, char **argv) {
+	if (argc >= 2 && !strcmp(argv[1],"trace")) {
+		if (argc == 3 && (!strcmp(argv[2],"--help") || !strcmp(argv[2],"-h"))) {
+			printf("Usage: %s trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]\n"
+				   "Report a ray or player-box sweep against compiled Quake 3 world brushes.\n"
+				   "A fraction of 1 means the endpoint is reachable. Coordinates are Quake units.\n",argv[0]);
+			return 0;
+		}
+		double start[3], end[3], half[3] = {0};
+		if (argc < 5 || argc > 6 || parse_xyz(argv[3],start) || parse_xyz(argv[4],end) ||
+			(argc == 6 && parse_xyz(argv[5],half)) || half[0] < 0 || half[1] < 0 || half[2] < 0) {
+			MC_ERR("error: expected trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]\n");
+			return 2;
+		}
+		return mc_trace_bsp(argv[2],start,end,half) != 0;
+	}
 	/* Subcommand sugar: rewrite leading positional verbs into the
 	   canonical -i / -o / --validate / --info / --player flag form so
 	   the rest of the parser stays a single code path.
@@ -226,20 +267,7 @@ int main(int argc, char **argv) {
 				printf("Usage: %s validate <file> [-v]\n\nRun format-limit and sanity checks. Exits non-zero on issues.\n", argv[0]);
 				return 0;
 			} else if (!strcmp(verb, "convert")) {
-				printf("Usage: %s convert <input> <output> [options]\n\n"
-					   "Options:\n"
-					   "  --fps <N>          glTF animation sample rate (default 15)\n"
-					   "  --skin             emit a .skin sidecar\n"
-					   "  --shader           emit a .shader sidecar\n"
-					   "  --shader-in <p>    apply an existing .shader file\n"
-					   "  --skin-in <p>      apply an existing .skin file\n"
-					   "  --subdivide <N>    Loop subdivision iterations\n"
-					   "  --decimate <R>     keep R*100%% of triangles\n"
-					   "  --map-scale <N>    map units per input unit (glTF/GLB: 64, otherwise: 1)\n"
-					   "  --gen-lods [N]     auto-generate N LOD levels\n"
-					   "  --asset-root <d>   texture search directory\n"
-					   "  -v, --verbose      verbose output\n"
-					   "  -q, --quiet        errors only\n", argv[0]);
+				print_help(argv[0]);
 				return 0;
 			} else if (!strcmp(verb, "player")) {
 				printf("Usage: %s player <dir|file> <output> [options]\n\n"
@@ -297,7 +325,8 @@ int main(int argc, char **argv) {
 	int player_mode = 0;
 	int subdivide_levels = 0;
 	float decimate_ratio = -1.0f;
-	double map_scale = 0.0;
+	double scale = 0.0;
+	const char *q3map2 = "q3map2", *map_game = "quake3", *game_path = NULL;
 	int gen_lods = 0;            /* number of additional LOD levels to generate (0 = off) */
 	float gen_lod_ratios[8] = {0.5f, 0.25f, 0.125f, 0.0625f, 0.03125f, 0.015625f, 0.0078125f, 0.00390625f};
 
@@ -347,12 +376,18 @@ int main(int argc, char **argv) {
 			}
 			if (decimate_ratio < 0.0f) decimate_ratio = 0.0f;
 			if (decimate_ratio > 1.0f) decimate_ratio = 1.0f;
-		} else if (!strcmp(a, "--map-scale") && i + 1 < argc) {
+		} else if (!strcmp(a, "--q3map2") && i + 1 < argc) {
+			q3map2 = argv[++i];
+		} else if (!strcmp(a, "--map-game") && i + 1 < argc) {
+			map_game = argv[++i];
+		} else if (!strcmp(a, "--game-path") && i + 1 < argc) {
+			game_path = argv[++i];
+		} else if ((!strcmp(a, "--scale") || !strcmp(a, "--map-scale")) && i + 1 < argc) {
 			const char *value = argv[++i];
 			char *end;
-			map_scale = strtod(value, &end);
-			if (end == value || *end || !isfinite(map_scale) || map_scale <= 0.0) {
-				MC_ERR("error: --map-scale expects a positive finite number\n");
+			scale = strtod(value, &end);
+			if (end == value || *end || !isfinite(scale) || scale <= 0.0) {
+				MC_ERR("error: %s expects a positive finite number\n", a);
 				return 2;
 			}
 		} else if (!strcmp(a, "--gen-lods")) {
@@ -417,8 +452,16 @@ int main(int argc, char **argv) {
 	if (!player_mode || !path_is_directory(input)) {
 		inFmt = mc_guess_format(input);
 		if (inFmt == MC_FMT_MAP) {
-			MC_ERR("error: .map is an output-only format\n");
-			return 2;
+			mc_format_t target = mc_guess_format(output);
+			if (info_only || player_mode || (target != MC_FMT_GLTF && target != MC_FMT_GLB)) {
+				MC_ERR("error: MAP input requires glTF or GLB preview output\n");
+				return 2;
+			}
+			if (game_path && !path_is_directory(game_path)) {
+				MC_ERR("error: --game-path must name a game installation directory\n");
+				return 2;
+			}
+			return mc_preview_map(input, output, q3map2, map_game, game_path, asset_roots) != 0;
 		}
 		if (inFmt == MC_FMT_UNKNOWN && !player_mode) {
 			MC_ERR("error: cannot detect input format from extension: %s\n", input);
@@ -426,13 +469,16 @@ int main(int argc, char **argv) {
 		}
 	}
 
-	int map_output = !info_only && mc_guess_format(output) == MC_FMT_MAP;
+	const mc_format_t requested_format = info_only ? MC_FMT_UNKNOWN : mc_guess_format(output);
+	int map_output = requested_format == MC_FMT_MAP;
+	int gltf_input = inFmt == MC_FMT_GLB || inFmt == MC_FMT_GLTF;
 	if (map_output && path_is_directory(output)) {
 		MC_ERR("error: .map output must be a file: %s\n", output);
 		return 2;
 	}
-	if (map_scale == 0.0)
-		map_scale = inFmt == MC_FMT_GLB || inFmt == MC_FMT_GLTF ? 64.0 : 1.0;
+	const int explicit_scale = scale != 0.0;
+	if (!explicit_scale)
+		scale = map_output && gltf_input ? 64.0 : 1.0;
 
 	mc_model_t model;
 	mc_model_init(&model);
@@ -444,7 +490,12 @@ int main(int argc, char **argv) {
 		switch (inFmt) {
 		case MC_FMT_GLTF:
 		case MC_FMT_GLB:
-			rc = map_output ? mc_load_gltf_for_map(input, &model, fps, output) : mc_load_gltf(input, &model, fps);
+			if (map_output)
+				rc = mc_load_gltf_for_map(input, &model, fps, output);
+			else if (requested_format == MC_FMT_MD3 && !player_mode)
+				rc = mc_load_gltf_for_md3(input, &model, fps, output);
+			else
+				rc = mc_load_gltf(input, &model, fps);
 			break;
 		case MC_FMT_MD3:
 			rc = mc_load_md3(input, &model);
@@ -553,6 +604,25 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	const int static_md3 = gltf_input && requested_format == MC_FMT_MD3 && !player_mode &&
+		!model.is_player_bundle && model.numFrames == 1 && model.numJoints == 0;
+	if (explicit_scale && !map_output && !static_md3) {
+		MC_ERR("error: --scale applies to MAP or static glTF to MD3 output\n");
+		mc_model_free(&model);
+		return 2;
+	}
+	if (static_md3 && decimate_ratio < 0.0f) {
+		size_t tris[MD3_MAX_LODS] = {0};
+		for (int i = 0; i < model.numSurfaces; ++i) {
+			const mc_surface_t *s = &model.surfaces[i];
+			if (s->lod >= 0 && s->lod < MD3_MAX_LODS)
+				tris[s->lod] += s->numTris;
+		}
+		decimate_ratio = 1.0f;
+		for (int i = 0; i < MD3_MAX_LODS; ++i)
+			if (tris[i] > 9500)
+				decimate_ratio = fminf(decimate_ratio, 9500.0f/tris[i]);
+	}
 	if (!map_output && decimate_ratio >= 0.0f && decimate_ratio < 1.0f) {
 		MC_LOG("decimate: keeping %.1f%% of triangles per surface\n", decimate_ratio * 100.0f);
 		if (mc_decimate(&model, decimate_ratio) != 0) {
@@ -649,7 +719,7 @@ int main(int argc, char **argv) {
 							mc_strip_extension(base);
 							snprintf(lodPath, sizeof(lodPath), "%s_%d.md3", base, L);
 						}
-						wrc = mc_save_md3(lodPath, &lodm);
+						wrc = static_md3 ? mc_save_static_md3(lodPath, &lodm, scale) : mc_save_md3(lodPath, &lodm);
 						if (wrc == 0 && L > 0) {
 							MC_LOG("wrote %s (LOD %d, %d surfaces)\n", lodPath, L, nMatch);
 						}
@@ -690,7 +760,7 @@ int main(int argc, char **argv) {
 		case MC_FMT_MAP:
 			if (inFmt != MC_FMT_GLTF && inFmt != MC_FMT_GLB)
 				mc_copy_map_textures(output, &model, asset_roots);
-			wrc = mc_save_map_with_options(output, &model, map_scale, decimate_ratio, asset_roots);
+			wrc = mc_save_hybrid_map(output, &model, scale, decimate_ratio, asset_roots);
 			break;
 		default:
 			break;

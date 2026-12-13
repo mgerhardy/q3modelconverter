@@ -37,6 +37,9 @@ set(LIB_SRCS
 	src/mc_gltf_write.c
 	src/mc_map.c
 	src/mc_map_bake.c
+	src/mc_map_hybrid.c
+	src/mc_map_preview.c
+	src/mc_bsp.c
 
 	src/mc_q3shader.c
 	src/mc_animcfg.c
@@ -107,6 +110,22 @@ set_tests_properties(info_cube_subcmd PROPERTIES DEPENDS roundtrip)
 add_test(NAME convert_cube_md3_to_glb
 	COMMAND ${PROJECT_NAME} convert ${CMAKE_BINARY_DIR}/cube.md3 ${CMAKE_BINARY_DIR}/cube_subcmd.glb)
 set_tests_properties(convert_cube_md3_to_glb PROPERTIES DEPENDS roundtrip)
+
+find_program(MC_Q3MAP2_PREVIEW NAMES q3map2)
+if (MC_Q3MAP2_PREVIEW)
+	execute_process(COMMAND ${MC_Q3MAP2_PREVIEW} -convert OUTPUT_VARIABLE _q3map2_help
+		ERROR_VARIABLE _q3map2_help TIMEOUT 5)
+	if (_q3map2_help MATCHES "ase\\|obj\\|gltf")
+		add_test(NAME preview_map_to_glb COMMAND ${PROJECT_NAME} convert
+			${CMAKE_BINARY_DIR}/isolated_faces.map ${CMAKE_BINARY_DIR}/map_preview.glb
+			--q3map2 ${MC_Q3MAP2_PREVIEW})
+		set_tests_properties(preview_map_to_glb PROPERTIES DEPENDS roundtrip)
+		add_test(NAME preview_hybrid_map_to_glb COMMAND ${PROJECT_NAME} convert
+			${CMAKE_BINARY_DIR}/hybrid_cube.map ${CMAKE_BINARY_DIR}/hybrid_cube_preview.glb
+			--q3map2 ${MC_Q3MAP2_PREVIEW})
+		set_tests_properties(preview_hybrid_map_to_glb PROPERTIES DEPENDS roundtrip)
+	endif()
+endif()
 
 # glTF-Validator: run on all .glb/.gltf outputs when the tool is available.
 find_program(GLTF_VALIDATOR NAMES gltf_validator gltf-validator)

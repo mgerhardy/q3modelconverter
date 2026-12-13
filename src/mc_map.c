@@ -17,6 +17,18 @@ int mc_map_texture_directory(const char *path, char dir[MC_MAX_PATH], char prefi
 		mc_dirname(map_dir, root, sizeof(root));
 	else
 		mc_q_strncpy(root, map_dir, sizeof(root));
+	if (mc_guess_format(path) == MC_FMT_MD3) {
+		char ancestor[MC_MAX_PATH], parent[MC_MAX_PATH];
+		mc_q_strncpy(ancestor, map_dir, sizeof(ancestor));
+		while (ancestor[0] && strcmp(ancestor, ".")) {
+			mc_dirname(ancestor, parent, sizeof(parent));
+			if (!strcasecmp(mc_basename(ancestor), "models")) {
+				mc_q_strncpy(root, parent, sizeof(root));
+				break;
+			}
+			mc_q_strncpy(ancestor, parent, sizeof(ancestor));
+		}
+	}
 	if (!root[0])
 		mc_q_strncpy(root, "/", sizeof(root));
 	mc_q_strncpy(name, mc_basename(path), sizeof(name));
@@ -73,7 +85,7 @@ void mc_copy_map_textures(const char *path, mc_model_t *m, const char *const *as
 	}
 }
 
-static int check_geometry(const mc_model_t *m, double scale, size_t *triangles) {
+int mc_map_check_geometry(const mc_model_t *m, double scale, size_t *triangles) {
 	*triangles = 0;
 	if (m->numFrames < 1 || !isfinite(scale) || scale <= 0.0) {
 		MC_ERR("map: need a static pose and a positive finite scale\n");
@@ -110,7 +122,7 @@ static int check_geometry(const mc_model_t *m, double scale, size_t *triangles) 
 }
 
 /* The brushDef texture basis is defined by q3map2's ComputeAxisBase. */
-static void texture_basis(const double n[3], double x[3], double y[3]) {
+void mc_map_texture_basis(const double n[3], double x[3], double y[3]) {
 	double nx = fabs(n[0]) < 1e-6 ? 0.0 : n[0];
 	double ny = fabs(n[1]) < 1e-6 ? 0.0 : n[1];
 	double nz = fabs(n[2]) < 1e-6 ? 0.0 : n[2];
@@ -127,7 +139,7 @@ static const double default_matrix[2][3] = {{1.0 / 64, 0, 0}, {0, 1.0 / 64, 0}};
 static void face_matrix(const double p[3][3], const double n[3],
 						const double uv[3][2], double matrix[2][3]) {
 	double x[3], y[3], u[3], v[3];
-	texture_basis(n, x, y);
+	mc_map_texture_basis(n, x, y);
 	for (int i = 0; i < 3; ++i) {
 		u[i] = map_dot(p[i], x);
 		v[i] = map_dot(p[i], y);
@@ -147,7 +159,7 @@ static void face_matrix(const double p[3][3], const double n[3],
 	}
 }
 
-static void write_face(FILE *f, const double a[3], const double b[3], const double c[3],
+void mc_map_write_face(FILE *f, const double a[3], const double b[3], const double c[3],
 					   const double matrix[2][3], const char *shader) {
 	fprintf(f, "( %.10g %.10g %.10g ) ( %.10g %.10g %.10g ) ( %.10g %.10g %.10g ) "
 			"( ( %.10g %.10g %.10g ) ( %.10g %.10g %.10g ) ) %s 134217728 0 0\n",
@@ -155,7 +167,7 @@ static void write_face(FILE *f, const double a[3], const double b[3], const doub
 			matrix[0][0], matrix[0][1], matrix[0][2], matrix[1][0], matrix[1][1], matrix[1][2], shader);
 }
 
-static void map_shader(const mc_surface_t *s, char name[MC_MAX_QPATH]) {
+void mc_map_shader(const mc_surface_t *s, char name[MC_MAX_QPATH]) {
 	const char *shader = s->shader;
 	if (!strncasecmp(shader, "textures/", 9))
 		shader += 9;
@@ -497,7 +509,7 @@ static int write_region(FILE *f, const mesh_t *mesh, const region_t *r, const ch
 	const int *idx = mesh->surface->indices + 3*(size_t)r->faces[0];
 	const double *n = mesh->facets[r->faces[0]].normal;
 	double p[3][3], uv[3][2], x[3], y[3];
-	texture_basis(n, x, y);
+	mc_map_texture_basis(n, x, y);
 	for (int i = 0; i < 3; ++i) {
 		memcpy(p[i], mesh->points[idx[i]], sizeof(p[i]));
 		get_uv(mesh->surface, idx[i], uv[i]);
@@ -522,7 +534,7 @@ static int write_region(FILE *f, const mesh_t *mesh, const region_t *r, const ch
 	}
 	if (!solid)
 		fputs("{\nbrushDef\n{\n", f);
-	write_face(f, p[0], p[1], p[2], matrix, shader);
+	mc_map_write_face(f, p[0], p[1], p[2], matrix, shader);
 	if (solid)
 		return 0;
 
@@ -531,7 +543,7 @@ static int write_region(FILE *f, const mesh_t *mesh, const region_t *r, const ch
 	for (int i = 0; i < 3; ++i)
 		for (int k = 0; k < 3; ++k)
 			back[i][k] = p[i][k] - n[k]*MAP_BRUSH_DEPTH;
-	write_face(f, back[0], back[2], back[1], default_matrix, "common/caulk");
+	mc_map_write_face(f, back[0], back[2], back[1], default_matrix, "common/caulk");
 	for (int i = 0; i < r->size; ++i) {
 		const double *a = mesh->points[r->sides[i].vertex], *b = mesh->points[r->sides[i].other];
 		double qa[3], qb[3], depth[3];
@@ -541,7 +553,7 @@ static int write_region(FILE *f, const mesh_t *mesh, const region_t *r, const ch
 			qb[k] = b[k] - db*n[k];
 			depth[k] = qa[k] - MAP_BRUSH_DEPTH*n[k];
 		}
-		write_face(f, qa, depth, qb, default_matrix, "common/caulk");
+		mc_map_write_face(f, qa, depth, qb, default_matrix, "common/caulk");
 	}
 	fputs("}\n}\n", f);
 	return 0;
@@ -628,7 +640,7 @@ static int fitting_mesh(const mc_model_t *model, mc_model_t *fit, float ratio, s
 int mc_save_map_with_options(const char *path, const mc_model_t *m, double scale, float ratio,
 							 const char *const *asset_roots) {
 	size_t triangles;
-	if (check_geometry(m, scale, &triangles) != 0)
+	if (mc_map_check_geometry(m, scale, &triangles) != 0)
 		return -1;
 	char dir[MC_MAX_PATH] = "", prefix[MC_MAX_QPATH] = "";
 	char (*images)[MC_MAX_PATH] = mc_calloc((size_t)m->numSurfaces, sizeof(*images));
@@ -676,7 +688,7 @@ int mc_save_map_with_options(const char *path, const mc_model_t *m, double scale
 			continue;
 		const mc_surface_t *source = &m->surfaces[i];
 		char shader[MC_MAX_QPATH];
-		map_shader(source, shader);
+		mc_map_shader(source, shader);
 		mc_map_bake *bake = NULL;
 		if (images[i][0]) {
 			bake = mc_map_bake_create(source, scale, images[i], dir, prefix, i);

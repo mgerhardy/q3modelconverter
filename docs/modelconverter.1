@@ -105,13 +105,20 @@ Show help.
 .SH FORMATS
 MD3 (vertex animation), IQM (skeletal), MDR (skeletal, including
 compressed frames), glTF 2.0 / GLB, ASE, and 3DS.
-Quake 3 .map brush primitives are supported for output.
+Quake 3 MAP output fits editable brush primitives and quadratic patches,
+generates collision brushes and saves remaining geometry as ASE detail.
+Use \fB\-\-scale\fR to set output units for MAP or static glTF to MD3.
+MAP input can be converted to glTF or GLB for previews using a NetRadiant
+q3map2 with glTF export. Use \fB\-\-q3map2\fR to set the compiler path,
+\fB\-\-map\-game\fR to set the game profile, \fB\-\-game\-path\fR to
+set the game installation and \fB\-\-asset\-root\fR to add game data directories.
 .SH EXAMPLES
 .nf
 modelconverter -i player.glb -o upper.md3
 modelconverter --info -i upper.md3
 modelconverter --player -i models/players/padman/ -o padman.glb
-modelconverter convert forklift.glb forklift.map
+modelconverter convert forklift.glb wop/maps/forklift.map
+modelconverter trace test.bsp 0,-80,24 0,-40,24 15,15,24
 .fi
 .SH AUTHOR
 World of Padman Team

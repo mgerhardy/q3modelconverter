@@ -419,10 +419,16 @@ const char *mc_format_name(mc_format_t f);
 /* Conversion entry points (each returns 0 on success). */
 int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint);
 int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path);
+int mc_load_gltf_for_md3(const char *path, mc_model_t *out, float fps_hint, const char *md3_path);
 int mc_save_map(const char *path, const mc_model_t *m, double scale);
+int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, float ratio,
+					   const char *const *asset_roots);
 int mc_save_map_with_options(const char *path, const mc_model_t *m, double scale, float ratio,
 							 const char *const *asset_roots);
 int mc_map_texture_directory(const char *path, char dir[MC_MAX_PATH], char prefix[MC_MAX_QPATH]);
+int mc_preview_map(const char *input, const char *output, const char *q3map2, const char *game, const char *game_path,
+				   const char *const *asset_roots);
+int mc_trace_bsp(const char *path, const double start[3], const double end[3], const double half[3]);
 void mc_copy_map_textures(const char *path, mc_model_t *m, const char *const *asset_roots);
 /* `asset_roots` is an optional NULL-terminated array of directories
    searched for textures referenced by surfaces.  When the file is found
@@ -432,6 +438,7 @@ int mc_save_gltf(const char *path, const mc_model_t *m, int as_glb, const char *
 
 int mc_load_md3(const char *path, mc_model_t *out);
 int mc_save_md3(const char *path, const mc_model_t *m);
+int mc_save_static_md3(const char *path, const mc_model_t *m, double scale);
 
 int mc_load_iqm(const char *path, mc_model_t *out);
 int mc_save_iqm(const char *path, const mc_model_t *m);

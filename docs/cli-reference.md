@@ -4,9 +4,11 @@
 
 ```
 modelconverter [options] -i <input> -o <output>
+modelconverter convert <input> <output> [options]
 modelconverter --info -i <file>
 modelconverter --validate -i <file>
 modelconverter --player -i <dir> -o <output>
+modelconverter trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]
 ```
 
 ## Options
@@ -24,8 +26,11 @@ modelconverter --player -i <dir> -o <output>
 | `--no-auto-shader` | Don't auto-discover `.shader` files |
 | `--player` | Force player-bundle mode |
 | `--subdivide <N>` | Apply N iterations of Loop subdivision |
-| `--decimate <R>` | QEM decimation keeping R×100% of triangles |
-| `--map-scale <N>` | Map units per input unit. Defaults to 64 for glTF/GLB and 1 for other inputs |
+| `--decimate <R>` | QEM decimation keeping R×100% of triangles. Controls ASE detail density for MAP export |
+| `--scale <N>` | Output units per input unit for MAP or static glTF to MD3. Defaults to 64 for glTF/GLB to MAP and 1 otherwise. `--map-scale` is an alias |
+| `--q3map2 <path>` | NetRadiant compiler for MAP previews (default `q3map2`) |
+| `--map-game <name>` | q3map2 game profile for MAP previews (default `quake3`) |
+| `--game-path <dir>` | Game installation directory for MAP previews |
 | `--gen-lods [N]` | Auto-generate N additional LOD levels (default 2) |
 | `--gen-lod-ratios <r1,r2,...>` | Triangle-keep ratios per LOD |
 | `--asset-root <dir>` | Add a texture search directory or `.pk3` file (repeatable) |
@@ -48,21 +53,35 @@ modelconverter --player -i <dir> -o <output>
 | `.mdr` | ✓ (including compressed frames) | ✓ |
 | `.ase` | ✓ | ✓ |
 | `.3ds` | ✓ | ✓ |
-| `.map` | | ✓ (Quake 3 brush primitives) |
+| `.map` | ✓ (glTF/GLB preview via NetRadiant q3map2) | ✓ (brushes, patches, ASE detail and collision brushes) |
+
+### MAP preview
+
+```bash
+modelconverter convert maps/prefab.map prefab.glb --q3map2 /path/to/q3map2 --map-game wop --game-path ~/dev/oss/worldofpadman
+```
+
+Use a NetRadiant q3map2 build with `-convert -format gltf`. The converter runs
+only the BSP stage, so the preview includes brushes, tessellated patches and
+`misc_model` geometry without VIS or baked lighting. Quake coordinates are
+exported in map units using the glTF axis convention. `.gltf` output embeds
+its buffer in JSON. The game installation, the map's asset directory and repeated `--asset-root`
+directories provide textures, shaders and models. For small standalone
+prefabs the BSP stage can retry with a temporary invisible room around
+the origin. Compiler files go into a scratch directory beside the preview.
 
 ## Map sources
 
 ```bash
-modelconverter convert forklift.glb forklift.map
-modelconverter convert forklift.glb forklift.map --map-scale 80 --decimate 0.003
+modelconverter convert forklift.glb wop/maps/forklift.map
+modelconverter convert forklift.glb wop/maps/forklift.map --scale 80 --decimate 0.1
 ```
 
-The exporter fits the first pose and base LOD. A closed convex component
-with a small set of planes can become a solid brush. Adjacent planar
-faces can share a convex outline and form a detail brush with caulk
-on its back and edges. Fitted curved regions become editable quadratic
-`patchDef2` surfaces. The fitter targets roughly 1,100 working triangles
-on dense meshes. `--decimate` controls that fitting mesh density.
+The exporter fits brushes and editable quadratic patches to the first
+pose and base LOD. It bakes their textures from the original mesh and
+saves geometry outside the fitted regions as reduced ASE detail. Keep
+the generated models, textures and shaders in the same game data root
+as the MAP.
 `--decimate 1` skips mesh reduction and still fits brushes and patches.
 Thin geometry and openings can need manual cleanup in Radiant.
 

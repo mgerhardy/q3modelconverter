@@ -1,16 +1,5 @@
 # Workflow Recipes
 
-## Blender → MD3
-
-```bash
-# 1. Export from Blender as GLB (File > Export > glTF)
-# 2. Optionally optimise with gltfpack
-gltfpack -i player.glb -o player_opt.glb -si 0.8 -noq -ke
-
-# 3. Convert to MD3 with skin and shader sidecars
-modelconverter -i player_opt.glb -o upper.md3 --skin --shader
-```
-
 ## Player bundle round-trip
 
 ```bash
@@ -59,3 +48,43 @@ modelconverter -i model.glb -o model.md3 --shader-path baseq3/pak0.pk3
 modelconverter --validate -i models/players/padman/upper.md3
 # Exits non-zero if any format limit is exceeded
 ```
+
+## Editable World of Padman prefabs
+
+```bash
+modelconverter convert prop.glb staging/wop/maps/prop.map
+modelconverter convert staging/wop/maps/prop.map prop-preview.glb \
+  --map-game wop --game-path ~/dev/oss/worldofpadman
+```
+
+Open the MAP in NetRadiant and keep the generated `models/`, `textures/`
+and `scripts/` directories alongside `maps/` in the same game data root.
+The export fits axis-aligned planes, roundovers and cylinders in the first
+pose, projects the original base-color texture onto them and keeps the
+rest as an ASE model. It uses simple collision brushes for supported
+solid regions. Thin features can remain visual detail.
+
+The preview uses NetRadiant q3map2. Set `--q3map2 /path/to/q3map2` if it is
+outside `PATH`. Open the resulting GLB in a viewer such as F3D.
+
+## Static MD3 props
+
+```bash
+modelconverter convert prop.glb staging/wop/models/prop.md3 --scale 64
+```
+
+For static glTF and GLB inputs, the converter selects a triangle budget,
+compacts vertices and splits surfaces to fit Quake 3 renderer buffers
+(999 vertices and 1999 triangles per surface, at most 32 surfaces per LOD).
+Use `--decimate 0.1` to choose a triangle ratio. `--scale 64` matches the
+default scale of GLB to MAP. MD3 otherwise keeps the source scale.
+
+## Check collision in a compiled MAP
+
+```bash
+modelconverter trace staging/wop/maps/test.bsp 0,-80,24 0,-40,24 15,15,24
+```
+
+The optional half extents sweep a player-sized box against the world
+brushes. Omit them to trace a ray against solid brushes. A fraction of
+1 means the endpoint is reachable. The command also prints BSP counts.

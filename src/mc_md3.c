@@ -422,3 +422,128 @@ int mc_save_md3(const char *path, const mc_model_t *m) {
 	free(surfSizes);
 	return rc;
 }
+
+typedef struct {
+	int index;
+	float center;
+} md3_triangle_t;
+
+static int compare_triangles(const void *p, const void *q) {
+	const md3_triangle_t *a = p, *b = q;
+	if (a->center != b->center)
+		return (a->center > b->center)-(a->center < b->center);
+	return (a->index > b->index)-(a->index < b->index);
+}
+
+int mc_save_static_md3(const char *path, const mc_model_t *m, double scale) {
+	/* The renderer's batch buffers are smaller than the MD3 file format. */
+	enum { BATCH_VERTS = 999, BATCH_TRIS = 1999 };
+	mc_model_t packed;
+	mc_model_init(&packed);
+	mc_frame_t *frame = mc_model_add_frame(&packed);
+	*frame = m->frames[0];
+	for (int k = 0; k < 3; ++k) {
+		frame->bounds[0][k] *= scale;
+		frame->bounds[1][k] *= scale;
+	}
+	frame->radius *= scale;
+	for (int i = 0; i < m->numTags; ++i) {
+		mc_tag_t *tag = mc_model_add_tag_slot(&packed,1);
+		*tag = m->tags[i];
+		for (int k = 0; k < 3; ++k)
+			tag->origin[k] *= scale;
+	}
+
+	int rc = 0;
+	for (int i = 0; i < m->numSurfaces && !rc; ++i) {
+		const mc_surface_t *s = &m->surfaces[i];
+		if (!s->numTris)
+			continue;
+		md3_triangle_t *order = mc_calloc((size_t)s->numTris,sizeof(*order));
+		int *remap = mc_malloc((size_t)s->numVerts*sizeof(*remap));
+		int axis = 0;
+		float mins[3], maxs[3];
+		mc_compute_bounds(s->xyz,s->numVerts,mins,maxs,NULL);
+		for (int k = 1; k < 3; ++k)
+			if (maxs[k]-mins[k] > maxs[axis]-mins[axis])
+				axis = k;
+		for (int t = 0; t < s->numTris; ++t) {
+			order[t].index = t;
+			for (int j = 0; j < 3; ++j) {
+				int v = s->indices[3*(size_t)t+j];
+				if (v < 0 || v >= s->numVerts) {
+					MC_ERR("md3: invalid triangle index on '%s'\n",s->name);
+					rc = -1;
+					break;
+				}
+				float coordinate = s->xyz[3*(size_t)v+axis];
+				if (!isfinite(coordinate)) {
+					MC_ERR("md3: invalid position on '%s'\n",s->name);
+					rc = -1;
+					break;
+				}
+				order[t].center += coordinate/3;
+			}
+			if (rc)
+				break;
+		}
+		if (!rc && (s->numVerts > BATCH_VERTS || s->numTris > BATCH_TRIS))
+			qsort(order,(size_t)s->numTris,sizeof(*order),compare_triangles);
+		for (int v = 0; v < s->numVerts; ++v)
+			remap[v] = -1;
+		for (int first = 0; !rc && first < s->numTris;) {
+			if (packed.numSurfaces == MD3_MAX_SURFACES) {
+				MC_ERR("md3: renderer needs at most %d surfaces; lower --decimate or merge materials\n",MD3_MAX_SURFACES);
+				rc = -1;
+				break;
+			}
+			int vertices[BATCH_VERTS], indices[BATCH_TRIS*3], nv = 0, nt = 0;
+			while (first+nt < s->numTris && nt < BATCH_TRIS) {
+				const int *tri = s->indices+3*(size_t)order[first+nt].index;
+				int newVerts = 0;
+				for (int j = 0; j < 3; ++j)
+					newVerts += remap[tri[j]] < 0;
+				if (nv+newVerts > BATCH_VERTS)
+					break;
+				for (int j = 0; j < 3; ++j) {
+					int v = tri[j];
+					if (remap[v] < 0) {
+						remap[v] = nv;
+						vertices[nv++] = v;
+					}
+					indices[3*nt+j] = remap[v];
+				}
+				++nt;
+			}
+			mc_surface_t *dst = mc_model_add_surface(&packed);
+			mc_surface_alloc(dst,nv,nt,1);
+			mc_q_strncpy(dst->name,s->name,sizeof(dst->name));
+			mc_q_strncpy(dst->shader,s->shader,sizeof(dst->shader));
+			mc_q_strncpy(dst->texture,s->texture,sizeof(dst->texture));
+			memcpy(dst->indices,indices,3*(size_t)nt*sizeof(*indices));
+			for (int j = 0; j < nv; ++j) {
+				int v = vertices[j];
+				remap[v] = -1;
+				for (int k = 0; k < 3; ++k) {
+					double value = s->xyz[3*(size_t)v+k]*scale;
+					if (!isfinite(value) || value < -32768*MD3_XYZ_SCALE || value > 32767*MD3_XYZ_SCALE)
+						rc = -1;
+					dst->xyz[3*(size_t)j+k] = value;
+				}
+				memcpy(dst->normal+3*(size_t)j,s->normal+3*(size_t)v,3*sizeof(float));
+				memcpy(dst->st+2*(size_t)j,s->st+2*(size_t)v,2*sizeof(float));
+			}
+			if (rc)
+				MC_ERR("md3: positions exceed the MD3 coordinate range; reduce --scale\n");
+			first += nt;
+		}
+		free(remap);
+		free(order);
+	}
+	if (!rc) {
+		MC_LOG("md3: %d renderer batches\n",packed.numSurfaces);
+		rc = mc_save_md3(path,&packed);
+	}
+	mc_model_free(&packed);
+	return rc;
+}

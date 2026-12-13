@@ -677,6 +677,67 @@ static int test_ase_winding(const char *path, const mc_model_t *cube) {
 	return 0;
 }
 
+static int test_hybrid_map(const char *path, const mc_model_t *cube) {
+	char dir[MC_MAX_PATH], prefix[MC_MAX_QPATH], image[MC_MAX_PATH];
+	CHECK(mc_map_texture_directory(path,dir,prefix) == 0,"could not create fixture texture directory");
+	mc_join_path(image,sizeof(image),dir,"cube.png");
+	const unsigned char color[] = {220,100,40};
+	CHECK(mc_image_write_rgb(image,color,1,1) == 0,"could not write fixture texture");
+	mc_model_t textured = *cube;
+	mc_surface_t surface = cube->surfaces[0];
+	textured.surfaces = &surface;
+	mc_join_path(surface.texture,sizeof(surface.texture),prefix,"cube.png");
+	CHECK(mc_save_hybrid_map(path,&textured,64,1,NULL) == 0, "could not export hybrid map");
+	unsigned char *data = mc_read_file(path,NULL);
+	CHECK(data, "could not read hybrid map");
+	const char *map = (const char *)data;
+	CHECK(strstr(map,"\nbrushDef\n") && strstr(map,"\n\"classname\" \"misc_model\"\n"),
+		  "hybrid must contain editable brushes and remaining detail");
+	CHECK(strstr(map,"\"model\" \"models/mc_hybrid_cube/detail.ase\""), "prefab model path must be game relative");
+	CHECK(strstr(map,"mc_hybrid_cube/collision"), "hidden brush faces must use the generated collision shader");
+	free(data);
+	char root[MC_MAX_PATH], shader[MC_MAX_PATH];
+	mc_dirname(path,root,sizeof(root));
+	mc_join_path(shader,sizeof(shader),root,"scripts/mc_hybrid_cube.shader");
+	data = mc_read_file(shader,NULL);
+	CHECK(data && strstr((const char *)data,"textures/mc_hybrid_cube/cube\n{") &&
+		  strstr((const char *)data,"surfaceparm nodraw"),"detail shader must resolve its texture and hide collision");
+	free(data);
+	return 0;
+}
+
+static int test_md3_budget(const char *path) {
+	mc_model_t m;
+	mc_model_init(&m);
+	mc_model_add_frame(&m);
+	mc_surface_t *s = mc_model_add_surface(&m);
+	enum { TRIS = 400, VERTS = 3*TRIS };
+	mc_surface_alloc(s,VERTS,TRIS,1);
+	mc_q_strncpy(s->shader,"textures/test/grid",sizeof(s->shader));
+	for (int i = 0; i < VERTS; ++i) {
+		s->indices[i] = i;
+		s->xyz[3*i] = (float)(i/3)/64 + (i%3 == 2 ? .5f : 0);
+		s->xyz[3*i+1] = i%3 == 1 ? 1 : 0;
+		s->normal[3*i+2] = 1;
+		s->st[2*i] = i%3 == 2 ? 1 : 0;
+	}
+	mc_compute_bounds(s->xyz,VERTS,m.frames[0].bounds[0],m.frames[0].bounds[1],&m.frames[0].radius);
+	CHECK(mc_save_static_md3(path,&m,16) == 0,"could not save renderer-safe MD3");
+	mc_model_free(&m);
+	CHECK(mc_load_md3(path,&m) == 0 && m.numSurfaces == 2,"expected two renderer batches");
+	int total = 0;
+	for (int i = 0; i < m.numSurfaces; ++i) {
+		const mc_surface_t *batch = &m.surfaces[i];
+		CHECK(batch->numVerts <= 999 && batch->numTris <= 1999,"renderer batch exceeded limits");
+		CHECK(!strcmp(batch->shader,"textures/test/grid"),"material changed during partitioning");
+		total += batch->numTris;
+	}
+	CHECK(total == TRIS && m.surfaces[0].xyz[4] == 16 && m.surfaces[0].st[4] == 1,
+		  "partitioning must preserve geometry, scale and UVs");
+	mc_model_free(&m);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *tmp = (argc > 1) ? argv[1] : ".";
 	char path[1024];
@@ -704,6 +765,10 @@ int main(int argc, char **argv) {
 	rc |= round_trip_tris("3ds ", path, mc_save_3ds, mc_load_3ds, &cube);
 	snprintf(path, sizeof(path), "%s/isolated_faces.map", tmp);
 	rc |= test_map_export(path);
+	snprintf(path, sizeof(path), "%s/hybrid_cube.map", tmp);
+	rc |= test_hybrid_map(path, &cube);
+	snprintf(path, sizeof(path), "%s/renderer_budget.md3", tmp);
+	rc |= test_md3_budget(path);
 	snprintf(path, sizeof(path), "%s/y_up.gltf", tmp);
 	rc |= test_gltf_axes(path);
 

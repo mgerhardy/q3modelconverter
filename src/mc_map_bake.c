@@ -73,9 +73,9 @@ static int build_node(mc_map_bake *bake, int first, int count) {
 
 mc_map_bake *mc_map_bake_create(const mc_surface_t *surface, double scale, const char *image,
 							   const char *directory, const char *shader_prefix, int surface_index) {
-	int width, height;
-	unsigned char *rgb = mc_image_read_rgb(image, &width, &height);
-	if (!rgb) {
+	int width = 0, height = 0;
+	unsigned char *rgb = image ? mc_image_read_rgb(image, &width, &height) : NULL;
+	if (image && !rgb) {
 		MC_ERR("map: cannot decode base color '%s'\n", image);
 		return NULL;
 	}
@@ -87,7 +87,8 @@ mc_map_bake *mc_map_bake_create(const mc_surface_t *surface, double scale, const
 	bake->surface = surface_index;
 	mc_q_strncpy(bake->directory, directory, sizeof(bake->directory));
 	mc_q_strncpy(bake->prefix, shader_prefix+9, sizeof(bake->prefix));
-	bake->atlas = mc_calloc((size_t)BAKE_SIZE * BAKE_SIZE, 3);
+	if (rgb)
+		bake->atlas = mc_calloc((size_t)BAKE_SIZE * BAKE_SIZE, 3);
 	bake->points = mc_malloc((size_t)surface->numVerts * sizeof(*bake->points));
 	bake->triangles = mc_malloc((size_t)surface->numTris * sizeof(*bake->triangles));
 	bake->nodes = mc_malloc((size_t)surface->numTris * 2 * sizeof(*bake->nodes));
@@ -167,10 +168,7 @@ static void intersect_node(const mc_map_bake *bake, int index, ray_t *ray) {
 	}
 }
 
-static int sample_color(const mc_map_bake *bake, ray_t *ray, unsigned char rgb[3]) {
-	intersect_node(bake, 0, ray);
-	if (ray->face < 0)
-		return 0;
+static void hit_color(const mc_map_bake *bake, const ray_t *ray, unsigned char rgb[3]) {
 	double uv[2];
 	const int *v = bake->source->indices + (size_t)ray->face*3;
 	const float *st = bake->source->st;
@@ -182,6 +180,42 @@ static int sample_color(const mc_map_bake *bake, ray_t *ray, unsigned char rgb[3
 	int x = (int)(uv[0]*bake->width);
 	int y = (int)(uv[1]*bake->height);
 	memcpy(rgb, &bake->image[3*((size_t)y*bake->width+x)], 3);
+}
+
+static int sample_color(const mc_map_bake *bake, ray_t *ray, unsigned char rgb[3]) {
+	intersect_node(bake, 0, ray);
+	if (ray->face < 0)
+		return 0;
+	hit_color(bake, ray, rgb);
+	return 1;
+}
+
+int mc_map_bake_probe(const mc_map_bake *bake, const double point[3], const double outward[3],
+					  double distance, double hit[3], double normal[3], unsigned char rgb[3]) {
+	ray_t ray = {.dist = distance, .face = -1};
+	for (int k = 0; k < 3; ++k) {
+		ray.p[k] = point[k];
+		ray.n[k] = outward[k];
+		ray.inverse[k] = fabs(outward[k]) < 1e-10 ? 0.0 : 1.0/outward[k];
+	}
+	intersect_node(bake, 0, &ray);
+	if (ray.face < 0)
+		return 0;
+	const int *v = bake->source->indices + (size_t)ray.face*3;
+	double ab[3], ac[3];
+	for (int k = 0; k < 3; ++k) {
+		const double a = bake->points[v[0]][k];
+		ab[k] = bake->points[v[1]][k] - a;
+		ac[k] = bake->points[v[2]][k] - a;
+		hit[k] = a + ray.u*ab[k] + ray.v*ac[k];
+	}
+	map_cross(ac, ab, normal);
+	double length = sqrt(map_dot(normal, normal));
+	if (length > 0)
+		for (int k = 0; k < 3; ++k)
+			normal[k] /= length;
+	if (rgb && bake->image)
+		hit_color(bake, &ray, rgb);
 	return 1;
 }
 
