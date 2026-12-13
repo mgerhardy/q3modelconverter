@@ -653,7 +653,7 @@ static void clip_detail(detail_t *d, const vertex_t *poly, int n, int next) {
 	emit_detail(d,poly,n);
 }
 
-static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, float ratio, int keep_seams) {
+static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, float ratio) {
 	mc_model_init(m);
 	mc_model_add_frame(m);
 	mc_surface_t *src = mc_model_add_surface(m);
@@ -665,12 +665,8 @@ static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, 
 	if (s->st)
 		memcpy(src->st,s->st,2*(size_t)s->numVerts*sizeof(float));
 	memcpy(src->indices,s->indices,3*(size_t)s->numTris*sizeof(int));
-	if (ratio < 1) {
-		if (keep_seams)
-			mc_decimate_detail(m,ratio);
-		else
-			mc_decimate(m,ratio);
-	}
+	if (ratio < 1)
+		mc_decimate_detail(m,ratio);
 }
 
 static double surface_coverage(const mc_surface_t *s, double scale, const mc_map_bake *target,
@@ -701,15 +697,7 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 						float ratio, const region_t *regions, int n, double tolerance,
 						const mc_map_bake *original, int automatic, double output_scale) {
 	mc_model_t simplified;
-	int keep_seams = 1;
-	simplify_detail(&simplified,s,scale,ratio,keep_seams);
-	/* shortcut: fall back if fixed seams exceed the maximum detail budget, until paired seam collapses are available. */
-	if (ratio < .5f && simplified.surfaces[0].numTris > fmax(1,2.0*ratio*s->numTris)) {
-		MC_LOG("map: fixed seams exceed the ASE detail budget on '%s'\n",s->name);
-		keep_seams = 0;
-		mc_model_free(&simplified);
-		simplify_detail(&simplified,s,scale,ratio,keep_seams);
-	}
+	simplify_detail(&simplified,s,scale,ratio);
 	if (automatic && ratio < 1.0f) {
 		const mc_surface_t *reduced = &simplified.surfaces[0];
 		double forward = 0, backward = 0;
@@ -723,7 +711,7 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 			   tolerance,forward*100,backward*100);
 		if (forward < .95 || backward < .95) {
 			mc_model_free(&simplified);
-			simplify_detail(&simplified,s,scale,fminf(1,2*ratio),keep_seams);
+			simplify_detail(&simplified,s,scale,fminf(1,2*ratio));
 		}
 	}
 	const mc_surface_t *src = &simplified.surfaces[0];
@@ -857,6 +845,180 @@ static void split_clip(const clip_grid_t *grid, const clip_region_t *r, clip_reg
 	}
 }
 
+typedef struct {
+	double p[3];
+	unsigned char state;
+	int unsupported;
+} support_sample_t;
+
+static int clip_has_support(const clip_region_t *regions, int count, const double origin[3],
+							double step, int x, int y, double z) {
+	double h = (z-origin[2])/step;
+	for (int i = 0; i < count; ++i) {
+		const clip_region_t *r = &regions[i];
+		if (2*r->filled >= clip_volume(r) && x >= r->lo[0] && x < r->hi[0] &&
+			y >= r->lo[1] && y < r->hi[1] && h >= r->lo[2]-.1 && h <= r->hi[2]+.35)
+			return 1;
+	}
+	return 0;
+}
+
+static int write_support(FILE *f, const support_sample_t *sample, const int *group, int total,
+						 double step, const char *shader, double scale) {
+	enum { SIDES = 12 };
+	double center[3] = {0};
+	for (int i = 0; i < total; ++i)
+		for (int k = 0; k < 3; ++k)
+			center[k] += sample[group[i]].p[k]/total;
+	double xx = 0, yy = 0, xy = 0, xz = 0, yz = 0;
+	double limit[SIDES], normal[SIDES][2];
+	double radius = 0;
+	for (int i = 0; i < SIDES; ++i) {
+		double a = i*(2*M_PI/SIDES);
+		normal[i][0] = cos(a);
+		normal[i][1] = sin(a);
+		limit[i] = -HUGE_VAL;
+	}
+	for (int i = 0; i < total; ++i) {
+		double p[3];
+		map_difference(sample[group[i]].p,center,p);
+		xx += p[0]*p[0]; yy += p[1]*p[1]; xy += p[0]*p[1]; xz += p[0]*p[2]; yz += p[1]*p[2];
+		radius = fmax(radius,fmax(fabs(p[0]),fabs(p[1])));
+		for (int j = 0; j < SIDES; ++j)
+			limit[j] = fmax(limit[j],normal[j][0]*p[0]+normal[j][1]*p[1]);
+	}
+	double det = xx*yy-xy*xy;
+	if (det <= 1e-10)
+		return 0;
+	double sx = (xz*yy-yz*xy)/det, sy = (yz*xx-xz*xy)/det;
+	if (sx*sx+sy*sy > .95)
+		return 0;
+	int flat = 0;
+	for (int i = 0; i < total; ++i) {
+		double p[3];
+		map_difference(sample[group[i]].p,center,p);
+		flat += fabs(p[2]-sx*p[0]-sy*p[1]) <= step;
+	}
+	if (flat < .9*total)
+		return 0;
+
+	radius += step;
+	double ring[SIDES+4][2] = {{-radius,-radius},{radius,-radius},{radius,radius},{-radius,radius}};
+	int n = 4;
+	for (int i = 0; i < SIDES; ++i) {
+		double next[SIDES+4][2];
+		int vertices = 0;
+		double boundary = limit[i]+step*.25;
+		for (int j = 0; j < n; ++j) {
+			const double *a = ring[j], *b = ring[(j+1)%n];
+			double da = a[0]*normal[i][0]+a[1]*normal[i][1]-boundary;
+			double db = b[0]*normal[i][0]+b[1]*normal[i][1]-boundary;
+			if (da <= 0) {
+				memcpy(next[vertices++],a,2*sizeof(double));
+			}
+			if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+				double t = da/(da-db);
+				for (int k = 0; k < 2; ++k)
+					next[vertices][k] = a[k]+t*(b[k]-a[k]);
+				++vertices;
+			}
+		}
+		n = vertices;
+		memcpy(ring,next,(size_t)n*sizeof(*ring));
+	}
+	if (n < 3)
+		return 0;
+	double area = 0;
+	for (int i = 0; i < n; ++i) {
+		const double *a = ring[i], *b = ring[(i+1)%n];
+		area += a[0]*b[1]-a[1]*b[0];
+	}
+	/* A compact footprint avoids putting solid material over a concave opening. */
+	if (total*step*step < .38*area)
+		return 0;
+	double bottom[SIDES+4][3], top[SIDES+4][3];
+	for (int i = 0; i < n; ++i) {
+		top[i][0] = bottom[i][0] = center[0]+ring[i][0];
+		top[i][1] = bottom[i][1] = center[1]+ring[i][1];
+		top[i][2] = center[2]+sx*ring[i][0]+sy*ring[i][1]-.12*step;
+		bottom[i][2] = top[i][2]-fmax(.4*step,1/scale);
+	}
+	int far = 1, wide = 2;
+	for (int i = 2; i < n; ++i)
+		if (hypot(ring[i][0]-ring[0][0],ring[i][1]-ring[0][1]) >
+			hypot(ring[far][0]-ring[0][0],ring[far][1]-ring[0][1]))
+			far = i;
+	double separation = 0;
+	for (int i = 1; i < n; ++i) {
+		double cross = (ring[far][0]-ring[0][0])*(ring[i][1]-ring[0][1])-
+			(ring[far][1]-ring[0][1])*(ring[i][0]-ring[0][0]);
+		if (fabs(cross) > fabs(separation)) {
+			wide = i;
+			separation = cross;
+		}
+	}
+	if (fabs(separation) < step*step)
+		return 0;
+	if (separation < 0) {
+		int swap = far;
+		far = wide;
+		wide = swap;
+	}
+	fputs("{\nbrushDef\n{\n",f);
+	write_scaled_face(f,bottom[0],bottom[far],bottom[wide],q3_matrix,shader,scale);
+	write_scaled_face(f,top[0],top[wide],top[far],q3_matrix,shader,scale);
+	for (int i = 0; i < n; ++i)
+		write_scaled_face(f,bottom[i],top[i],bottom[(i+1)%n],q3_matrix,shader,scale);
+	fputs("}\n}\n",f);
+	return 1;
+}
+
+static int write_thin_supports(FILE *f, const mc_map_bake *bake, const clip_region_t *regions, int count,
+							   const double origin[3], double step, const int n[3], const char *shader, double scale) {
+	enum { SUPPORT_LIMIT = 8, MIN_SUPPORT_CELLS = 24 };
+	int samples = n[0]*n[1];
+	support_sample_t *sample = mc_calloc((size_t)samples,sizeof(*sample));
+	int *group = mc_malloc((size_t)samples*sizeof(*group));
+	const double up[3] = {0,0,1};
+	double height = n[2]*step;
+	/* shortcut: recover the topmost exposed sheet per column, sample multiple hits for stacked thin platforms. */
+	for (int y = 0; y < n[1]; ++y) for (int x = 0; x < n[0]; ++x) {
+		support_sample_t *p = &sample[y*n[0]+x];
+		double start[3] = {origin[0]+(x+.5)*step,origin[1]+(y+.5)*step,origin[2]+height};
+		double normal[3];
+		if (mc_map_bake_probe(bake,start,up,height,p->p,normal,NULL) && normal[2] >= .7) {
+			p->state = 1;
+			p->unsupported = !clip_has_support(regions,count,origin,step,x,y,p->p[2]);
+		}
+	}
+
+	int written = 0;
+	for (int i = 0; i < samples && written < SUPPORT_LIMIT; ++i) {
+		if (sample[i].state != 1)
+			continue;
+		int total = 1, unsupported = 0;
+		group[0] = i;
+		sample[i].state = 2;
+		for (int j = 0; j < total; ++j) {
+			int p = group[j], x = p%n[0], y = p/n[0];
+			unsupported += sample[p].unsupported;
+			int neighbors[] = {x ? p-1 : -1,x+1<n[0] ? p+1 : -1,y ? p-n[0] : -1,y+1<n[1] ? p+n[0] : -1};
+			for (int k = 0; k < 4; ++k) {
+				int q = neighbors[k];
+				if (q >= 0 && sample[q].state == 1 && fabs(sample[q].p[2]-sample[p].p[2]) <= .9*step) {
+					group[total++] = q;
+					sample[q].state = 2;
+				}
+			}
+		}
+		if (total >= MIN_SUPPORT_CELLS && unsupported >= 8 && 4*unsupported >= total)
+			written += write_support(f,sample,group,total,step,shader,scale);
+	}
+	free(group);
+	free(sample);
+	return written;
+}
+
 static int write_collision(FILE *f, const mc_model_t *m, double fit_scale, const char *shader, double scale) {
 	enum { MAX_GRID = 96, MAX_BRUSHES = 128 };
 	size_t nv = 0, nt = 0;
@@ -914,9 +1076,6 @@ static int write_collision(FILE *f, const mc_model_t *m, double fit_scale, const
 	grid.sum = mc_calloc(summed,sizeof(*grid.sum));
 	mc_map_bake *bake = mc_map_bake_create(source,fit_scale,NULL,"","textures/",0);
 	mc_map_bake_voxels(bake,bounds.lo,step,n,cells);
-	mc_map_bake_finish(bake);
-	free(combined.xyz);
-	free(combined.indices);
 	for (int z = 1; z <= n[2]; ++z) for (int y = 1; y <= n[1]; ++y) for (int x = 1; x <= n[0]; ++x) {
 		unsigned char flags = cells[(x-1)+(size_t)n[0]*((y-1)+(size_t)n[1]*(z-1))];
 		int inside = flags & 7;
@@ -962,11 +1121,17 @@ static int write_collision(FILE *f, const mc_model_t *m, double fit_scale, const
 		box_cells += clip_volume(r);
 		++written;
 	}
+	int supports = write_thin_supports(f,bake,regions,count,bounds.lo,step,n,shader,scale);
+	mc_map_bake_finish(bake);
+	free(combined.xyz);
+	free(combined.indices);
 	free(grid.sum);
+	if (supports)
+		MC_LOG("map: added %d thin walkable supports\n",supports);
 	if (filled)
 		MC_LOG("map: collision covers %.1f%% of occupied cells with %d brushes (%.3g unit cells, %.1f%% empty brush volume)\n",
 			   covered*100.0/filled,written,step*scale,box_cells ? (box_cells-covered)*100.0/box_cells : 0);
-	return written;
+	return written+supports;
 }
 
 static int register_shader(const char *dir, const char *name) {

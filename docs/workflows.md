@@ -63,8 +63,10 @@ The export fits axis-aligned planes, roundovers and cylinders in the first
 pose, projects the original base-color texture onto them and keeps the
 rest as an ASE model. It samples the original mesh from three directions
 and approximates the resulting volume with solid collision brushes.
-Openings larger than the sampling resolution can remain passable. Very
-thin features can remain visual detail.
+Broad, shallow surfaces exposed from above can receive a separate
+sloped support brush at the same sampling resolution. This keeps thin
+platforms such as cymbals walkable without raising the volume grid
+resolution. Very small features can remain visual detail.
 
 The preview uses NetRadiant q3map2. Set `--q3map2 /path/to/q3map2` if it is
 outside `PATH`. Open the resulting GLB in a viewer such as F3D.

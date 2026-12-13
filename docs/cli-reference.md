@@ -89,9 +89,11 @@ with a fixed brush budget. Keep
 the generated models, textures and shaders in the same game data root
 as the MAP.
 
-The hybrid export preserves UV seams during simplification where the ASE
-detail budget allows, then stitches T-junctions in the ASE detail. An open
-edge can also meet a fitted brush or patch. The repair leaves open contours
+The hybrid export simplifies shared geometry together across UV seams and
+preserves separate UVs and normals for each side. The triangle ratio is a
+target. The simplifier can retain more faces to preserve topology and limit
+shape error. The exporter also stitches T-junctions in the ASE detail. An
+open edge can meet a fitted brush or patch. The repair leaves open contours
 intact when they lack a matching chain of edges.
 `--decimate 1` skips mesh reduction and still fits brushes and patches.
 Thin geometry and openings can need manual cleanup in Radiant.

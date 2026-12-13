@@ -248,15 +248,16 @@ static int compare_map_vertices(const void *a, const void *b) {
 	return memcmp(v->attributes, w->attributes, sizeof(v->attributes));
 }
 
-static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, int *parent, int keep_normals) {
-	/* Recover adjacency across coincident corners with matching attributes. */
+enum { WELD_POSITION, WELD_UV, WELD_ATTRIBUTES };
+
+static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, int *parent, int attributes) {
 	map_vertex_t *vertices = mc_calloc((size_t)s->numVerts, sizeof(*vertices));
 	int *remap = mc_malloc((size_t)s->numVerts * sizeof(*remap));
 	for (int i = 0; i < s->numVerts; ++i) {
 		memcpy(vertices[i].attributes, &s->xyz[(size_t)i * 3], 3 * sizeof(float));
-		if (s->st)
+		if (attributes >= WELD_UV && s->st)
 			memcpy(vertices[i].attributes + 3, &s->st[(size_t)i * 2], 2 * sizeof(float));
-		if (keep_normals && s->normal)
+		if (attributes == WELD_ATTRIBUTES && s->normal)
 			memcpy(vertices[i].attributes + 5, &s->normal[(size_t)i * 3], 3 * sizeof(float));
 		for (int k = 0; k < 8; ++k)
 			if (vertices[i].attributes[k] == 0.0f)
@@ -283,6 +284,114 @@ static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, in
 
 enum { DECIMATE_MODEL, DECIMATE_MAP_FIT, DECIMATE_MAP_DETAIL };
 
+static int preserves_link(const int_vec_t *tris, const int *vertices, int a, int b, const int shared[2]) {
+	int across[2] = {-1,-1};
+	for (int i = 0; i < 2; ++i)
+		for (int k = 0; k < 3; ++k) {
+			int v = vertices[3*(size_t)shared[i]+k];
+			if (v != a && v != b)
+				across[i] = v;
+		}
+	if (across[0] == across[1] || (tris[a].count == 3 && tris[b].count == 3))
+		return 0;
+	for (int i = 0; i < tris[a].count; ++i) {
+		const int *face = vertices+3*(size_t)tris[a].items[i];
+		for (int k = 0; k < 3; ++k) {
+			int v = face[k];
+			if (v == a || v == b || v == across[0] || v == across[1])
+				continue;
+			for (int j = 0; j < tris[b].count; ++j) {
+				const int *other = vertices+3*(size_t)tris[b].items[j];
+				if (other[0] == v || other[1] == v || other[2] == v)
+					return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+static void collapse_attributes(const int_vec_t *tris, const int *vertices, int *attrs, const int shared[2],
+								int a, int b, double t, float *uv, float *normal) {
+	int left[2], right[2];
+	for (int i = 0; i < 2; ++i)
+		for (int k = 0; k < 3; ++k) {
+			size_t j = 3*(size_t)shared[i]+k;
+			if (vertices[j] == a)
+				left[i] = attrs[j];
+			else if (vertices[j] == b)
+				right[i] = attrs[j];
+		}
+	/* A seam can end at one endpoint. Keep its forks as distinct attributes. */
+	if ((left[0] == left[1]) != (right[0] == right[1]))
+		return;
+	int pairs = left[0] == left[1] ? 1 : 2;
+	for (int i = 0; i < pairs; ++i) {
+		if (uv)
+			for (int k = 0; k < 2; ++k)
+				uv[2*(size_t)left[i]+k] = (1-t)*uv[2*(size_t)left[i]+k]+t*uv[2*(size_t)right[i]+k];
+		if (normal) {
+			float *out = normal+3*(size_t)left[i];
+			const float *in = normal+3*(size_t)right[i];
+			for (int k = 0; k < 3; ++k)
+				out[k] = (1-t)*out[k]+t*in[k];
+			double len = hypot(hypot(out[0],out[1]),out[2]);
+			if (len > 1e-20)
+				for (int k = 0; k < 3; ++k)
+					out[k] /= len;
+		}
+	}
+	for (int i = 0; i < tris[b].count; ++i)
+		for (int k = 0; k < 3; ++k) {
+			size_t j = 3*(size_t)tris[b].items[i]+k;
+			if (vertices[j] != b)
+				continue;
+			for (int pair = 0; pair < pairs; ++pair)
+				if (attrs[j] == right[pair]) {
+					attrs[j] = left[pair];
+					break;
+				}
+		}
+}
+
+static void pack_detail(mc_surface_t *s, const int *alive, const int *vertices, const int *attrs,
+						const float *xyz, const float *st, const float *normal, int triangles) {
+	int *remap = mc_malloc((size_t)s->numVerts*sizeof(*remap));
+	int numVerts = 0;
+	for (int i = 0; i < s->numVerts; ++i)
+		remap[i] = -1;
+	for (int t = 0; t < s->numTris; ++t)
+		if (alive[t])
+			for (int k = 0; k < 3; ++k) {
+				int *idx = &remap[attrs[3*(size_t)t+k]];
+				if (*idx < 0)
+					*idx = numVerts++;
+			}
+	mc_surface_t packed = {0};
+	mc_surface_alloc(&packed,numVerts,triangles,1);
+	size_t out = 0;
+	for (int t = 0; t < s->numTris; ++t) {
+		if (!alive[t])
+			continue;
+		for (int k = 0; k < 3; ++k) {
+			size_t j = 3*(size_t)t+k, attr = attrs[j], v = remap[attr];
+			packed.indices[out++] = (int)v;
+			memcpy(packed.xyz+3*v,xyz+3*(size_t)vertices[j],3*sizeof(float));
+			if (st)
+				memcpy(packed.st+2*v,st+2*attr,2*sizeof(float));
+			if (normal)
+				memcpy(packed.normal+3*v,normal+3*attr,3*sizeof(float));
+		}
+	}
+	free(remap);
+	free(s->xyz); free(s->normal); free(s->st); free(s->indices);
+	s->xyz = packed.xyz;
+	s->normal = packed.normal;
+	s->st = packed.st;
+	s->indices = packed.indices;
+	s->numVerts = numVerts;
+	s->numTris = triangles;
+}
+
 static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int mode) {
 	const int for_map = mode != DECIMATE_MODEL;
 	const int keep_seams = mode == DECIMATE_MAP_DETAIL;
@@ -290,10 +399,18 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 	const int oldTris = s->numTris;
 	if (targetTris >= oldTris || oldTris <= 1) {
 		if (mode == DECIMATE_MAP_FIT && oldTris > 1)
-			weld_map_indices(s, s->indices, NULL, NULL, 0);
+			weld_map_indices(s, s->indices, NULL, NULL, WELD_UV);
 		return 0;
 	}
 	if (targetTris < 1) targetTris = 1;
+	double detail_error_sq = 0;
+	if (keep_seams) {
+		float mins[3], maxs[3];
+		mc_compute_bounds(s->xyz,oldVerts,mins,maxs,NULL);
+		double span = fmax(maxs[0]-mins[0],fmax(maxs[1]-mins[1],maxs[2]-mins[2]));
+		double error = fmax(.2,span*.002);
+		detail_error_sq = error*error;
+	}
 
 	/* --- Allocate working state ------------------------------------ */
 	qem_t *Q = (qem_t *)mc_calloc((size_t)oldVerts, sizeof(qem_t));
@@ -306,7 +423,15 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 	for (int i = 0; i < oldTris; ++i) triAlive[i] = 1;
 	memcpy(triV, s->indices, sizeof(int) * (size_t)oldTris * 3);
 	if (for_map)
-		weld_map_indices(s, triV, vertAlive, vertParent, keep_seams);
+		weld_map_indices(s, triV, vertAlive, vertParent, keep_seams ? WELD_POSITION : WELD_UV);
+	int *triAttr = NULL;
+	if (keep_seams) {
+		/* Collapse shared geometry once, with separate UV and normal vertices per chart. */
+		size_t bytes = 3*(size_t)oldTris*sizeof(*triAttr);
+		triAttr = mc_malloc(bytes);
+		memcpy(triAttr,s->indices,bytes);
+		weld_map_indices(s,triAttr,NULL,NULL,WELD_ATTRIBUTES);
+	}
 	unsigned char *locked = keep_seams ? mc_calloc((size_t)oldVerts, 1) : NULL;
 
 	/* Per-vertex (frame_count x 3) positions, accumulated independently
@@ -360,7 +485,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		quadric of both endpoints.  We iterate edges via an open hash
 		table keyed by (min,max) endpoint pair. */
 	int hashCap = 16;
-	while (hashCap < oldTris * 8) hashCap *= 2;
+	while (hashCap < oldTris * 4) hashCap *= 2;
 	struct { uint64_t key; int tri; int side; } *eh =
 		(void *)mc_calloc((size_t)hashCap, sizeof(*eh));
 	for (int i = 0; i < hashCap; ++i) eh[i].key = (uint64_t)-1;
@@ -457,11 +582,13 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		int v0 = e.v0, v1 = e.v1;
 		if (!vertAlive[v0] || !vertAlive[v1]) continue;
 		/* Confirm the edge still exists by checking shared triangles. */
-		int shared = 0;
+		int shared = 0, shared_faces[2];
 		for (int i = 0; i < vertTris[v0].count; ++i) {
 			int t = vertTris[v0].items[i];
 			if (!triAlive[t]) continue;
 			if (iv_contains(&vertTris[v1], t)) {
+				if (shared < 2)
+					shared_faces[shared] = t;
 				++shared;
 				if (!for_map) break;
 			}
@@ -472,6 +599,9 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		qem_t sum = Q[v0]; qem_add(&sum, &Q[v1]);
 		double tParam, cost;
 		cost = edge_optimum(&sum, &xyz[v0 * 3], &xyz[v1 * 3], &tParam);
+		/* The trace of the quadric's normal block is the accumulated plane weight. */
+		if (keep_seams && cost > detail_error_sq*(sum.q[0]+sum.q[4]+sum.q[7]))
+			continue;
 		double tolerance = for_map ? cost * 1e-6 : EPS_COST;
 		if (cost > e.cost + tolerance) {
 			heap_push(&heap, cost, v0, v1);
@@ -481,6 +611,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		/* --- Perform the collapse: v1 -> v0 ------------------------ */
 		double tt = tParam;
 		double inv_t = 1.0 - tt;
+		if (keep_seams && (shared != 2 || !preserves_link(vertTris,triV,v0,v1,shared_faces)))
+			continue;
 		if (for_map) {
 			float merged[3];
 			for (int k = 0; k < 3; ++k)
@@ -491,13 +623,15 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 				!preserves_faces(&vertTris[v1], triV, xyz, v1, v0, merged))
 				continue;
 		}
+		if (keep_seams)
+			collapse_attributes(vertTris,triV,triAttr,shared_faces,v0,v1,tt,st,nrm);
 		for (int f = 0; f < numFrames; ++f) {
 			float *p0 = &xyz[(size_t)f * oldVerts * 3 + v0 * 3];
 			float *p1 = &xyz[(size_t)f * oldVerts * 3 + v1 * 3];
 			p0[0] = (float)(inv_t * p0[0] + tt * p1[0]);
 			p0[1] = (float)(inv_t * p0[1] + tt * p1[1]);
 			p0[2] = (float)(inv_t * p0[2] + tt * p1[2]);
-			if (nrm) {
+			if (nrm && !keep_seams) {
 				float *n0 = &nrm[(size_t)f * oldVerts * 3 + v0 * 3];
 				float *n1 = &nrm[(size_t)f * oldVerts * 3 + v1 * 3];
 				n0[0] = (float)(inv_t * n0[0] + tt * n1[0]);
@@ -507,7 +641,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 				if (l > 1e-20) { n0[0] = (float)(n0[0] / l); n0[1] = (float)(n0[1] / l); n0[2] = (float)(n0[2] / l); }
 			}
 		}
-		if (st) {
+		if (st && !keep_seams) {
 			float *u0 = &st[v0 * 2], *u1 = &st[v1 * 2];
 			u0[0] = (float)(inv_t * u0[0] + tt * u1[0]);
 			u0[1] = (float)(inv_t * u0[1] + tt * u1[1]);
@@ -559,9 +693,14 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		}
 	}
 	heap_free(&heap);
+	int *newIdxOf = NULL;
+	if (keep_seams) {
+		pack_detail(s,triAlive,triV,triAttr,xyz,st,nrm,aliveTris);
+		goto cleanup;
+	}
 
 	/* --- Compaction: remap surviving vertices and rebuild arrays --- */
-	int *newIdxOf = (int *)mc_malloc(sizeof(int) * (size_t)oldVerts);
+	newIdxOf = (int *)mc_malloc(sizeof(int) * (size_t)oldVerts);
 	int newVerts = 0;
 	for (int i = 0; i < oldVerts; ++i) {
 		newIdxOf[i] = vertAlive[i] ? newVerts++ : -1;
@@ -663,7 +802,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 	s->numVerts = newVerts;
 	s->numTris = newTris;
 
-	/* --- Cleanup -------------------------------------------------- */
+cleanup:
+	free(triAttr);
 	free(Q);
 	for (int i = 0; i < oldVerts; ++i) free(vertTris[i].items);
 	free(vertTris);

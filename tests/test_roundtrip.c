@@ -773,6 +773,78 @@ static int test_collision_columns(const mc_model_t *cube) {
 	return 0;
 }
 
+static int test_thin_collision_support(const char *path) {
+	enum { SIDES = 24 };
+	mc_model_t m;
+	mc_model_init(&m);
+	mc_model_add_frame(&m);
+	mc_surface_t *s = mc_model_add_surface(&m);
+	mc_surface_alloc(s,2*(SIDES+1),2*SIDES,1);
+	for (int disc = 0; disc < 2; ++disc) {
+		int base = disc*(SIDES+1);
+		s->xyz[3*base] = 92*disc;
+		for (int i = 0; i < SIDES; ++i) {
+			double theta = i*(2*M_PI/SIDES);
+			float x = 40*cos(theta), y = 40*sin(theta);
+			float *v = s->xyz+3*(base+i+1);
+			v[0] = 92*disc+x;
+			v[1] = y;
+			v[2] = .65f*x+.1f*y;
+			int *tri = s->indices+3*(disc*SIDES+i);
+			tri[0] = base;
+			tri[1] = base+(i+1)%SIDES+1;
+			tri[2] = base+i+1;
+		}
+	}
+	int result = mc_save_hybrid_map(path,&m,1,1,1,NULL);
+	mc_model_free(&m);
+	CHECK(result == 0,"could not export thin collision fixture");
+	unsigned char *data = mc_read_file(path,NULL);
+	CHECK(data,"could not read thin collision fixture");
+	int prisms = 0;
+	const char *p = (const char *)data;
+	while ((p = strstr(p,"brushDef\n{\n"))) {
+		const char *end = strstr(p,"\n}\n}\n");
+		CHECK(end,"invalid brush in thin collision fixture");
+		int faces = 0;
+		for (const char *face = p; (face = strstr(face," 134217728 0 0")) && face < end; ++face)
+			++faces;
+		prisms += faces > 6;
+		p = end+1;
+	}
+	free(data);
+	CHECK(prisms == 2,"two broad tilted discs must get one support brush each");
+	return 0;
+}
+
+static int test_seam_decimation(void) {
+	mc_model_t smooth, split;
+	make_cube(&smooth);
+	CHECK(mc_subdivide(&smooth,2) == 0,"could not build seam fixture");
+	const mc_surface_t *source = smooth.surfaces;
+	mc_model_init(&split);
+	mc_model_add_frame(&split);
+	mc_surface_t *s = mc_model_add_surface(&split);
+	const int triangles = source->numTris;
+	mc_surface_alloc(s,3*triangles,triangles,1);
+	for (int i = 0; i < 3*triangles; ++i) {
+		int from = source->indices[i];
+		s->indices[i] = i;
+		memcpy(s->xyz+3*i,source->xyz+3*from,3*sizeof(float));
+		memcpy(s->normal+3*i,source->normal+3*from,3*sizeof(float));
+		s->st[2*i] = source->st[2*from]+(i/3);
+		s->st[2*i+1] = source->st[2*from+1];
+	}
+	mc_model_free(&smooth);
+	CHECK(mc_decimate_detail(&split,.5f) == 0 && s->numTris <= triangles/2,
+		  "UV-split faces must still simplify");
+	mc_mesh_stats_t stats;
+	CHECK(!mc_mesh_topology(&split,1e-4,0,&stats) && !stats.boundary && !stats.nonmanifold && !stats.winding,
+		  "decimation must preserve a closed surface across UV seams");
+	mc_model_free(&split);
+	return 0;
+}
+
 static int test_t_junction(void) {
 	mc_model_t m;
 	mc_model_init(&m);
@@ -811,7 +883,10 @@ int main(int argc, char **argv) {
 
 	int rc = 0;
 	rc |= test_t_junction();
+	rc |= test_seam_decimation();
 	rc |= test_collision_columns(&cube);
+	snprintf(path, sizeof(path), "%s/thin_support.map", tmp);
+	rc |= test_thin_collision_support(path);
 	snprintf(path, sizeof(path), "%s/cube.md3", tmp);
 	rc |= round_trip("md3 ", path, mc_save_md3, mc_load_md3, &cube);
 	snprintf(path, sizeof(path), "%s/cube.iqm", tmp);
