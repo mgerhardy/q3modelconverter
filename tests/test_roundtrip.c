@@ -655,6 +655,28 @@ static int test_map_export(const char *path) {
 	return 0;
 }
 
+static int test_ase_winding(const char *path, const mc_model_t *cube) {
+	CHECK(mc_save_ase(path, cube) == 0, "could not save the ASE winding fixture");
+	unsigned char *text = mc_read_file(path, NULL);
+	CHECK(text && strstr((const char *)text, "*MESH_FACE\t0:\tA:\t0\tB:\t2\tC:\t1"),
+		  "ASE must emit counter-clockwise faces");
+	free(text);
+	mc_model_t dst;
+	CHECK(mc_load_ase(path, &dst) == 0 && dst.numSurfaces == 1, "could not reload the ASE fixture");
+	const mc_surface_t *a = &cube->surfaces[0], *b = &dst.surfaces[0];
+	CHECK(b->numTris == a->numTris, "wrong triangle count in ASE fixture");
+	for (int i = 0; i < a->numTris * 3; ++i) {
+		int from = a->indices[i], to = b->indices[i];
+		CHECK(memcmp(&a->xyz[3*from], &b->xyz[3*to], 3*sizeof(float)) == 0,
+			  "ASE load must restore Quake winding");
+		CHECK(memcmp(&a->st[2*from], &b->st[2*to], 2*sizeof(float)) == 0,
+			  "ASE UVs must follow the reordered corners");
+	}
+	CHECK(b->normal[2] == -1, "ASE front face must keep its outward normal");
+	mc_model_free(&dst);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *tmp = (argc > 1) ? argv[1] : ".";
 	char path[1024];
@@ -677,6 +699,7 @@ int main(int argc, char **argv) {
 	   check triangle count (verts will be numTris*3). */
 	snprintf(path, sizeof(path), "%s/cube.ase", tmp);
 	rc |= round_trip_tris("ase ", path, mc_save_ase, mc_load_ase, &cube);
+	rc |= test_ase_winding(path, &cube);
 	snprintf(path, sizeof(path), "%s/cube.3ds", tmp);
 	rc |= round_trip_tris("3ds ", path, mc_save_3ds, mc_load_3ds, &cube);
 	snprintf(path, sizeof(path), "%s/isolated_faces.map", tmp);
