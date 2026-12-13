@@ -41,6 +41,9 @@ _modelconverter() {
                 '--shader-path[shader search dir]:dir:_files' \
                 '--shader-depth[max shader discovery depth]:n' \
                 '--info[print info and exit]' \
+                '--json[print the info summary as JSON]' \
+                '--topology[report geometric mesh topology with info]' \
+                '--repair[stitch T-junctions during static model conversion]' \
                 '--validate[run checks and exit non-zero on issues]' \
                 '(-v --verbose)'{-v,--verbose}'[verbose output]' \
                 '(-q --quiet)'{-q,--quiet}'[errors only]' \

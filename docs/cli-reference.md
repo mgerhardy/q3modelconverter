@@ -6,6 +6,7 @@
 modelconverter [options] -i <input> -o <output>
 modelconverter convert <input> <output> [options]
 modelconverter --info -i <file>
+modelconverter info <file> [--scale <N>] [--topology] [--json]
 modelconverter --validate -i <file>
 modelconverter --player -i <dir> -o <output>
 modelconverter trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]
@@ -27,7 +28,7 @@ modelconverter trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]
 | `--player` | Force player-bundle mode |
 | `--subdivide <N>` | Apply N iterations of Loop subdivision |
 | `--decimate <R>` | QEM decimation keeping R×100% of triangles. Controls ASE detail density for MAP export |
-| `--scale <N>` | Output units per input unit for MAP or static glTF to MD3. Defaults to 64 for glTF/GLB to MAP and 1 otherwise. `--map-scale` is an alias |
+| `--scale <N>` | Output units per input unit for MAP or static glTF to MD3. With `info`, preview the scaled bounds. Defaults to 64 for glTF/GLB to MAP and 1 otherwise. `--map-scale` is an alias |
 | `--q3map2 <path>` | NetRadiant compiler for MAP previews (default `q3map2`) |
 | `--map-game <name>` | q3map2 game profile for MAP previews (default `quake3`) |
 | `--game-path <dir>` | Game installation directory for MAP previews |
@@ -37,6 +38,9 @@ modelconverter trace <map.bsp> <start x,y,z> <end x,y,z> [half-x,half-y,half-z]
 | `--shader-path <dir>` | Add a shader search directory or `.pk3` file (repeatable) |
 | `--shader-depth <N>` | Max recursion depth for shader discovery (default 6) |
 | `--info` | Print info and exit |
+| `--json` | Print counts and frame-0, LOD-0 bounds as JSON with `info` |
+| `--topology` | With `info`, report frame-0, LOD-0 open and non-manifold edges, winding conflicts, degenerate faces and T-junction edges |
+| `--repair` | During static model conversion, stitch T-junctions in LOD 0 while preserving materials and interpolating UVs and normals |
 | `--validate` | Run checks and exit non-zero on issues |
 | `-v, --verbose` | Verbose output |
 | `-q, --quiet` | Errors only |
@@ -82,6 +86,11 @@ pose and base LOD. It bakes their textures from the original mesh and
 saves geometry outside the fitted regions as reduced ASE detail. Keep
 the generated models, textures and shaders in the same game data root
 as the MAP.
+
+The hybrid export preserves UV seams during simplification where the ASE
+detail budget allows, then stitches T-junctions in the ASE detail. An open
+edge can also meet a fitted brush or patch. The repair leaves open contours
+intact when they lack a matching chain of edges.
 `--decimate 1` skips mesh reduction and still fits brushes and patches.
 Thin geometry and openings can need manual cleanup in Radiant.
 

@@ -88,7 +88,18 @@ beyond the asset roots. Repeatable.
 Max recursion depth for shader auto-discovery (default 6).
 .TP
 .B \-\-info
-Print info about the input and exit (no conversion).
+Print model info and frame-0 bounds in Quake XYZ. Use \fB\-\-scale\fR to
+preview a candidate output size.
+.TP
+.B \-\-json
+Print the model info summary as JSON.
+.TP
+.B \-\-topology
+With info, report open and non-manifold edges, winding conflicts,
+degenerate faces and T-junction edges in frame 0, LOD 0.
+.TP
+.B \-\-repair
+During static model conversion, stitch T-junctions in LOD 0.
 .TP
 .B \-\-validate
 Run format-limit and sanity checks on the input and exit non-zero

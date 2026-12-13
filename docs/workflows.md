@@ -67,6 +67,13 @@ solid regions. Thin features can remain visual detail.
 The preview uses NetRadiant q3map2. Set `--q3map2 /path/to/q3map2` if it is
 outside `PATH`. Open the resulting GLB in a viewer such as F3D.
 
+For a Rats map, compare the height of a placed reference prop with the
+input Z size from `modelconverter info prop.glb`. Divide the target
+height in Quake units by the reported input height to get `--scale`.
+The default glTF-to-MAP scale is 64, so `--scale 320` gives a fivefold
+enlargement. Use `modelconverter info prop.glb --scale 320 --json` to
+check the candidate size before exporting.
+
 ## Static MD3 props
 
 ```bash

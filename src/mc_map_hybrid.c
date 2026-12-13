@@ -401,8 +401,22 @@ static int fit_cylinders(const mc_surface_t *s, const box_t *b, double scale, do
 
 static const double q3_matrix[2][3] = {{1.0/64,0,0},{0,1.0/64,0}};
 
+static void write_scaled_face(FILE *f, const double a[3], const double b[3], const double c[3],
+							  const double matrix[2][3], const char *shader, double scale) {
+	const double points[3][3] = {
+		{a[0]*scale,a[1]*scale,a[2]*scale}, {b[0]*scale,b[1]*scale,b[2]*scale}, {c[0]*scale,c[1]*scale,c[2]*scale}
+	};
+	double uv[2][3];
+	for (int k = 0; k < 2; ++k) {
+		uv[k][0] = matrix[k][0]/scale;
+		uv[k][1] = matrix[k][1]/scale;
+		uv[k][2] = matrix[k][2];
+	}
+	mc_map_write_face(f,points[0],points[1],points[2],uv,shader);
+}
+
 static void write_box(FILE *f, const box_t *b, int side, const double matrix[2][3],
-					  const char *shader, const char *hidden) {
+					  const char *shader, const char *hidden, double scale) {
 	double x=b->lo[0], y=b->lo[1], z=b->lo[2], X=b->hi[0], Y=b->hi[1], Z=b->hi[2];
 	const double faces[6][3][3] = {
 		{{x,y,z},{x,Y,z},{x,y,Z}}, {{X,y,z},{X,y,Z},{X,Y,z}},
@@ -411,17 +425,18 @@ static void write_box(FILE *f, const box_t *b, int side, const double matrix[2][
 	};
 	fputs("{\nbrushDef\n{\n", f);
 	for (int i = 0; i < 6; ++i)
-		mc_map_write_face(f,faces[i][0],faces[i][1],faces[i][2],i == side ? matrix : q3_matrix,i == side ? shader : hidden);
+		write_scaled_face(f,faces[i][0],faces[i][1],faces[i][2],i == side ? matrix : q3_matrix,
+						  i == side ? shader : hidden,scale);
 	fputs("}\n}\n", f);
 }
 
-static void write_patch(FILE *f, const region_t *r, const char *shader) {
+static void write_patch(FILE *f, const region_t *r, const char *shader, double scale) {
 	fprintf(f,"{\npatchDef2\n{\n%s\n( %d %d 0 0 0 )\n(\n",shader,r->width,r->height);
 	for (int i = 0; i < r->width; ++i) {
 		fputs("( ",f);
 		for (int j = 0; j < r->height; ++j) {
 			const double *p = r->control[i][j];
-			fprintf(f,"( %.8g %.8g %.8g %.8g %.8g ) ",p[0],p[1],p[2],i/(r->width-1.0),j/(r->height-1.0));
+			fprintf(f,"( %.8g %.8g %.8g %.8g %.8g ) ",p[0]*scale,p[1]*scale,p[2]*scale,i/(r->width-1.0),j/(r->height-1.0));
 		}
 		fputs(")\n",f);
 	}
@@ -638,7 +653,7 @@ static void clip_detail(detail_t *d, const vertex_t *poly, int n, int next) {
 	emit_detail(d,poly,n);
 }
 
-static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, float ratio) {
+static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, float ratio, int keep_seams) {
 	mc_model_init(m);
 	mc_model_add_frame(m);
 	mc_surface_t *src = mc_model_add_surface(m);
@@ -650,8 +665,12 @@ static void simplify_detail(mc_model_t *m, const mc_surface_t *s, double scale, 
 	if (s->st)
 		memcpy(src->st,s->st,2*(size_t)s->numVerts*sizeof(float));
 	memcpy(src->indices,s->indices,3*(size_t)s->numTris*sizeof(int));
-	if (ratio < 1)
-		mc_decimate(m,ratio);
+	if (ratio < 1) {
+		if (keep_seams)
+			mc_decimate_detail(m,ratio);
+		else
+			mc_decimate(m,ratio);
+	}
 }
 
 static double surface_coverage(const mc_surface_t *s, double scale, const mc_map_bake *target,
@@ -680,9 +699,17 @@ static double surface_coverage(const mc_surface_t *s, double scale, const mc_map
 
 static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *shader, double scale,
 						float ratio, const region_t *regions, int n, double tolerance,
-						const mc_map_bake *original, int automatic) {
+						const mc_map_bake *original, int automatic, double output_scale) {
 	mc_model_t simplified;
-	simplify_detail(&simplified,s,scale,ratio);
+	int keep_seams = 1;
+	simplify_detail(&simplified,s,scale,ratio,keep_seams);
+	/* shortcut: fall back if fixed seams exceed the maximum detail budget, until paired seam collapses are available. */
+	if (ratio < .5f && simplified.surfaces[0].numTris > fmax(1,2.0*ratio*s->numTris)) {
+		MC_LOG("map: fixed seams exceed the ASE detail budget on '%s'\n",s->name);
+		keep_seams = 0;
+		mc_model_free(&simplified);
+		simplify_detail(&simplified,s,scale,ratio,keep_seams);
+	}
 	if (automatic && ratio < 1.0f) {
 		const mc_surface_t *reduced = &simplified.surfaces[0];
 		double forward = 0, backward = 0;
@@ -696,7 +723,7 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 			   tolerance,forward*100,backward*100);
 		if (forward < .95 || backward < .95) {
 			mc_model_free(&simplified);
-			simplify_detail(&simplified,s,scale,fminf(1,2*ratio));
+			simplify_detail(&simplified,s,scale,fminf(1,2*ratio),keep_seams);
 		}
 	}
 	const mc_surface_t *src = &simplified.surfaces[0];
@@ -746,7 +773,7 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 			for (int i = 0; i < nv; ++i) {
 				const vertex_t *v = &d.vertices[vertices[i]];
 				for (int k = 0; k < 3; ++k)
-					out->xyz[3*(size_t)i+k] = v->p[k];
+					out->xyz[3*(size_t)i+k] = v->p[k]*output_scale;
 				memcpy(out->normal+3*(size_t)i,v->normal,sizeof(v->normal));
 				memcpy(out->st+2*(size_t)i,v->uv,sizeof(v->uv));
 				d.remap[vertices[i]] = -1;
@@ -760,7 +787,7 @@ static void copy_detail(mc_model_t *model, const mc_surface_t *s, const char *sh
 	mc_model_free(&simplified);
 }
 
-static int write_collision(FILE *f, const region_t *regions, int n, const char *shader) {
+static int write_collision(FILE *f, const region_t *regions, int n, const char *shader, double scale) {
 	int count = 0;
 	for (int i = 0; i < n; ++i) for (int j = i+1; j < n; ++j) {
 		const region_t *a = &regions[i], *b = &regions[j];
@@ -780,7 +807,7 @@ static int write_collision(FILE *f, const region_t *regions, int n, const char *
 			}
 		}
 		if (box.hi[a->axis]-box.lo[a->axis] > 1 && area > .65*fmin(a->area,b->area)) {
-			write_box(f,&box,-1,q3_matrix,shader,shader);
+			write_box(f,&box,-1,q3_matrix,shader,shader,scale);
 			++count;
 		}
 	}
@@ -799,7 +826,7 @@ static int write_collision(FILE *f, const region_t *regions, int n, const char *
 		double y = fmax(a->lo[1],b->lo[1]), z = fmin(a->lo[2],b->lo[2])-1;
 		if (front-y > 2 && fabs(a->lo[1]-b->lo[1]) < 1 && a->hi[0] < b->lo[0]) {
 			const box_t bridge = {{a->lo[0],y,z-fmin(8,(front-y)*.3)},{b->hi[0],front,z}};
-			write_box(f,&bridge,-1,q3_matrix,shader,shader);
+			write_box(f,&bridge,-1,q3_matrix,shader,shader,scale);
 			++count;
 		}
 	}
@@ -816,10 +843,10 @@ static int write_collision(FILE *f, const region_t *regions, int n, const char *
 				points[z][j][k] = x*r->frame[0][k]+y*r->frame[1][k]+(z ? r->zmax : r->zmin)*r->frame[2][k];
 		}
 		fputs("{\nbrushDef\n{\n",f);
-		mc_map_write_face(f,points[0][0],points[0][1],points[0][2],q3_matrix,shader);
-		mc_map_write_face(f,points[1][0],points[1][2],points[1][1],q3_matrix,shader);
+		write_scaled_face(f,points[0][0],points[0][1],points[0][2],q3_matrix,shader,scale);
+		write_scaled_face(f,points[1][0],points[1][2],points[1][1],q3_matrix,shader,scale);
 		for (int j = 0; j < SIDES; ++j)
-			mc_map_write_face(f,points[0][j],points[1][j],points[0][(j+1)%SIDES],q3_matrix,shader);
+			write_scaled_face(f,points[0][j],points[1][j],points[0][(j+1)%SIDES],q3_matrix,shader,scale);
 		fputs("}\n}\n",f);
 		++count;
 	}
@@ -848,11 +875,14 @@ static void write_vertex_shader(FILE *out, const char *name, const char *image) 
 			" surfaceparm nolightmap\n {\n map %s\n rgbGen vertex\n }\n}\n",name,image,image);
 }
 
-int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, float ratio,
+int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, double fit_scale, float ratio,
 					   const char *const *asset_roots) {
 	size_t triangles;
-	if (mc_map_check_geometry(m,scale,&triangles))
+	if (!(fit_scale > 0) || !isfinite(fit_scale) || mc_map_check_geometry(m,scale,&triangles))
 		return -1;
+	/* Keep fitting and texture sampling stable as the prop is enlarged for a map. */
+	fit_scale = fmin(scale,fit_scale);
+	const double output_scale = scale/fit_scale;
 	int automatic = ratio < 0;
 	if (automatic)
 		ratio = (float)fmin(1.0,16000.0/triangles);
@@ -892,21 +922,21 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, floa
 			mc_join_path(image,sizeof(image),dir,mc_basename(s->texture));
 		else if (s->texture[0])
 			mc_find_texture_file(s->texture,asset_roots,image,sizeof(image));
-		mc_map_bake *bake = mc_map_bake_create(s,scale,image[0] ? image : NULL,dir,prefix,i);
+		mc_map_bake *bake = mc_map_bake_create(s,fit_scale,image[0] ? image : NULL,dir,prefix,i);
 		if (!bake && image[0]) {
 			image[0] = 0;
-			bake = mc_map_bake_create(s,scale,NULL,dir,prefix,i);
+			bake = mc_map_bake_create(s,fit_scale,NULL,dir,prefix,i);
 		}
 		if (!bake) {
 			rc = -1;
 			break;
 		}
-		box_t bounds = surface_bounds(s,scale);
+		box_t bounds = surface_bounds(s,fit_scale);
 		region_t regions[MAX_REGIONS] = {0};
 		int n = fit_planes(bake,&bounds,tolerance,regions);
 		memset(regions+n,0,(MAX_REGIONS-n)*sizeof(*regions));
 		n += fit_roundovers(bake,&bounds,tolerance,regions+n);
-		n += fit_cylinders(s,&bounds,scale,tolerance,regions+n);
+		n += fit_cylinders(s,&bounds,fit_scale,tolerance,regions+n);
 		int accepted = 0;
 		for (int j = 0; j < n; ++j) {
 			const region_t *r = &regions[j];
@@ -934,16 +964,16 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, floa
 					mc_join_path(texture,sizeof(texture),"textures",fallback);
 				write_vertex_shader(shaders,shader,texture);
 				use_shaders = 1;
-				write_patch(map,r,shader+9);
+				write_patch(map,r,shader+9,output_scale);
 				++patches;
 			} else {
-				write_box(map,&r->box,2*r->axis+(r->sign > 0),matrix,image[0] ? shader+9 : fallback,hidden+9);
+				write_box(map,&r->box,2*r->axis+(r->sign > 0),matrix,image[0] ? shader+9 : fallback,hidden+9,output_scale);
 				++brushes;
 			}
 			regions[accepted++] = *r;
 		}
 		if (!rc) {
-			collision += write_collision(map,regions,accepted,hidden+9);
+			collision += write_collision(map,regions,accepted,hidden+9,output_scale);
 			char material[MC_MAX_QPATH];
 			int local_image = image[0] && !strncmp(s->texture,prefix,len) && s->texture[len] == '/';
 			if (local_image) {
@@ -955,7 +985,7 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, floa
 				mc_join_path(material,sizeof(material),"textures",fallback);
 			}
 			int before = detail.numSurfaces;
-			copy_detail(&detail,s,material,scale,ratio,regions,accepted,tolerance,bake,automatic);
+			copy_detail(&detail,s,material,fit_scale,ratio,regions,accepted,tolerance,bake,automatic,output_scale);
 			for (int j = 0; j < before && local_image; ++j)
 				local_image = strcmp(detail.surfaces[j].shader,material) != 0;
 			if (detail.numSurfaces > before && local_image) {
@@ -978,7 +1008,16 @@ int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, floa
 		mc_ensure_directory(subdir);
 		mc_join_path(file,sizeof(file),subdir,"detail.ase");
 		snprintf(relative,sizeof(relative),"models/%s/detail.ase",mc_basename(prefix));
-		rc = mc_save_ase(file,&detail);
+		mc_mesh_stats_t before, after;
+		rc = mc_mesh_topology(&detail,output_scale*1e-4,1,&before);
+		if (!rc && mc_verbose > 0) {
+			rc = mc_mesh_topology(&detail,output_scale*1e-4,0,&after);
+			if (!rc)
+				MC_LOG("map: ASE topology: %zu T-junction edges stitched, %zu boundary edges remain\n",
+					   before.junctions,after.boundary);
+		}
+		if (!rc)
+			rc = mc_save_ase(file,&detail);
 		fprintf(map,"{\n\"classname\" \"misc_model\"\n\"model\" \"%s\"\n"
 				"\"origin\" \"0 0 0\"\n\"spawnflags\" \"64\"\n}\n",relative);
 	}

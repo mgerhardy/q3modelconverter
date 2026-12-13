@@ -687,7 +687,7 @@ static int test_hybrid_map(const char *path, const mc_model_t *cube) {
 	mc_surface_t surface = cube->surfaces[0];
 	textured.surfaces = &surface;
 	mc_join_path(surface.texture,sizeof(surface.texture),prefix,"cube.png");
-	CHECK(mc_save_hybrid_map(path,&textured,64,1,NULL) == 0, "could not export hybrid map");
+	CHECK(mc_save_hybrid_map(path,&textured,384,64,1,NULL) == 0, "could not export hybrid map");
 	unsigned char *data = mc_read_file(path,NULL);
 	CHECK(data, "could not read hybrid map");
 	const char *map = (const char *)data;
@@ -703,6 +703,15 @@ static int test_hybrid_map(const char *path, const mc_model_t *cube) {
 	CHECK(data && strstr((const char *)data,"textures/mc_hybrid_cube/cube\n{") &&
 		  strstr((const char *)data,"surfaceparm nodraw"),"detail shader must resolve its texture and hide collision");
 	free(data);
+	char ase[MC_MAX_PATH];
+	mc_join_path(ase,sizeof(ase),root,"models/mc_hybrid_cube/detail.ase");
+	mc_model_t detail;
+	CHECK(mc_load_ase(ase,&detail) == 0 && detail.numSurfaces == 1,"could not load scaled ASE detail");
+	float mins[3], maxs[3];
+	mc_compute_bounds(detail.surfaces[0].xyz,detail.surfaces[0].numVerts,mins,maxs,NULL);
+	for (int k = 0; k < 3; ++k)
+		CHECK(mins[k] == -384 && maxs[k] == 384,"ASE detail must use the same scale as the fitted shapes");
+	mc_model_free(&detail);
 	return 0;
 }
 
@@ -738,6 +747,36 @@ static int test_md3_budget(const char *path) {
 	return 0;
 }
 
+static int test_t_junction(void) {
+	mc_model_t m;
+	mc_model_init(&m);
+	mc_model_add_frame(&m);
+	mc_surface_t *s = mc_model_add_surface(&m);
+	mc_surface_alloc(s,3,1,1);
+	const float left[] = {0,0,0, 2,0,0, 1,-1,0};
+	const float uv[] = {0,0, 1,0, .5f,1};
+	memcpy(s->xyz,left,sizeof(left));
+	memcpy(s->st,uv,sizeof(uv));
+	for (int i = 0; i < 3; ++i)
+		s->indices[i] = i;
+	s = mc_model_add_surface(&m);
+	mc_surface_alloc(s,4,2,1);
+	const float right[] = {0,0,0, 2,0,0, 1,0,0, 1,1,0};
+	const int indices[] = {1,2,3, 2,0,3};
+	memcpy(s->xyz,right,sizeof(right));
+	memcpy(s->indices,indices,sizeof(indices));
+	mc_mesh_stats_t stats;
+	CHECK(!mc_mesh_topology(&m,1e-4,0,&stats) && stats.junctions == 1 && stats.boundary == 7,
+		  "T-junction across material surfaces went undetected");
+	CHECK(!mc_mesh_topology(&m,1e-4,1,&stats) && m.surfaces[0].numTris == 2,
+		  "repair must split the long edge");
+	CHECK(m.surfaces[0].st[6] == .5f,"split must interpolate the host face UV");
+	CHECK(!mc_mesh_topology(&m,1e-4,0,&stats) && !stats.junctions && stats.boundary == 4 && !stats.winding,
+		  "repair must leave the outer boundary and preserve winding");
+	mc_model_free(&m);
+	return 0;
+}
+
 int main(int argc, char **argv) {
 	const char *tmp = (argc > 1) ? argv[1] : ".";
 	char path[1024];
@@ -745,6 +784,7 @@ int main(int argc, char **argv) {
 	make_cube(&cube);
 
 	int rc = 0;
+	rc |= test_t_junction();
 	snprintf(path, sizeof(path), "%s/cube.md3", tmp);
 	rc |= round_trip("md3 ", path, mc_save_md3, mc_load_md3, &cube);
 	snprintf(path, sizeof(path), "%s/cube.iqm", tmp);

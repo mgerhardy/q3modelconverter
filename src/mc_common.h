@@ -418,10 +418,11 @@ const char *mc_format_name(mc_format_t f);
 
 /* Conversion entry points (each returns 0 on success). */
 int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint);
+int mc_inspect_gltf(const char *path, mc_model_t *out, float fps_hint);
 int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path);
 int mc_load_gltf_for_md3(const char *path, mc_model_t *out, float fps_hint, const char *md3_path);
 int mc_save_map(const char *path, const mc_model_t *m, double scale);
-int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, float ratio,
+int mc_save_hybrid_map(const char *path, const mc_model_t *m, double scale, double fit_scale, float ratio,
 					   const char *const *asset_roots);
 int mc_save_map_with_options(const char *path, const mc_model_t *m, double scale, float ratio,
 							 const char *const *asset_roots);
@@ -498,6 +499,13 @@ int mc_subdivide(mc_model_t *m, int iterations);
    are interpolated, normals are recomputed.  Returns 0 on success. */
 int mc_decimate(mc_model_t *m, float ratio);
 int mc_decimate_map(mc_model_t *m, float ratio);
+int mc_decimate_detail(mc_model_t *m, float ratio);
+
+typedef struct {
+	size_t boundary, nonmanifold, winding, degenerate, junctions;
+} mc_mesh_stats_t;
+
+int mc_mesh_topology(mc_model_t *m, double tolerance, int repair, mc_mesh_stats_t *stats);
 
 /* For every surface that currently has lod==0, generate `numLods`
    additional lower-detail copies (lod = 1..numLods) by duplicating the

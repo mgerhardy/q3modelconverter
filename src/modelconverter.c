@@ -41,6 +41,7 @@ static void print_help(const char *prog) {
 		   "\n"
 		   "Examples:\n"
 		   "  modelconverter convert prop.glb wop/maps/prop.map\n"
+		   "  modelconverter info prop.glb --scale 384 --json\n"
 		   "  modelconverter convert prop.glb wop/models/prop.md3 --scale 64\n"
 		   "  modelconverter convert wop/maps/prop.map preview.glb --map-game wop --game-path /path/to/worldofpadman\n"
 		   "\n"
@@ -68,7 +69,7 @@ static void print_help(const char *prog) {
 		   "                        kept coherent across frames\n"
 		   "      --map-scale <N>   map units per input unit (glTF/GLB: 64, otherwise: 1)\n"
 		   "                        For MAP output, --decimate controls ASE detail density\n"
-		   "      --scale <N>       output units per input unit for MAP or static glTF to MD3\n"
+		   "      --scale <N>       units per input unit for MAP, static glTF to MD3, or info\n"
 		   "                        Static MD3 defaults to 1 and fits Quake 3 renderer limits\n"
 		   "      --q3map2 <path>   NetRadiant compiler for MAP previews (default q3map2)\n"
 		   "      --map-game <name> q3map2 game profile for MAP previews (default quake3)\n"
@@ -86,7 +87,10 @@ static void print_help(const char *prog) {
 		   "      --shader-path <d> add a directory to scan recursively for *.shader files\n"
 		   "                        beyond the asset roots (repeatable)\n"
 		   "      --shader-depth <n> max recursion depth for shader auto-discovery (default 6)\n"
-		   "      --info            print info about <input> and exit\n"
+		   "      --info            print model info and frame-0 bounds; --scale previews size\n"
+		   "      --json            print the info summary as JSON\n"
+		   "      --topology        report open edges, non-manifold edges and T-junctions with info\n"
+		   "      --repair          stitch T-junctions when converting a static model\n"
 		   "      --validate        run format limit + sanity checks on <input> and exit non-zero\n"
 		   "                        if any issue is found (no output written)\n"
 		   "  -v, --verbose         verbose progress output\n"
@@ -95,8 +99,59 @@ static void print_help(const char *prog) {
 		   prog, prog, prog, prog, prog, prog);
 }
 
-static void print_info(const mc_model_t *m, const char *path) {
+static void print_info(const mc_model_t *m, const char *path, double scale, int json, const mc_mesh_stats_t *topology) {
+	double mins[3] = {INFINITY,INFINITY,INFINITY}, maxs[3] = {-INFINITY,-INFINITY,-INFINITY};
+	size_t triangles = 0;
+	for (int i = 0; i < m->numSurfaces; ++i) {
+		const mc_surface_t *s = &m->surfaces[i];
+		if (s->lod || !s->xyz || !s->indices)
+			continue;
+		triangles += (size_t)s->numTris;
+		for (size_t j = 0; j < (size_t)s->numTris*3; ++j) {
+			int index = s->indices[j];
+			if (index < 0 || index >= s->numVerts)
+				continue;
+			const float *v = s->xyz+3*(size_t)index;
+			for (int k = 0; k < 3; ++k) {
+				mins[k] = fmin(mins[k],v[k]*scale);
+				maxs[k] = fmax(maxs[k],v[k]*scale);
+			}
+		}
+	}
+	double size[3];
+	int bounded = 1;
+	for (int k = 0; k < 3; ++k) {
+		size[k] = maxs[k]-mins[k];
+		bounded &= isfinite(size[k]);
+	}
+	if (json) {
+		printf("{\"format\":\"%s\",\"frames\":%d,\"surfaces\":%d,\"tags\":%d,\"triangles\":%zu,"
+			   "\"scale\":%.9g,\"bounds\":",mc_format_name(mc_guess_format(path)),m->numFrames,m->numSurfaces,m->numTags,
+			   triangles,scale);
+		if (bounded) {
+			printf("{\"frame\":0,\"lod\":0,\"up_axis\":\"Z\",\"mins\":[%.9g,%.9g,%.9g],"
+				   "\"maxs\":[%.9g,%.9g,%.9g],\"size\":[%.9g,%.9g,%.9g]}",
+				   mins[0],mins[1],mins[2],maxs[0],maxs[1],maxs[2],size[0],size[1],size[2]);
+		} else {
+			fputs("null",stdout);
+		}
+		if (topology)
+			printf(",\"topology\":{\"boundary_edges\":%zu,\"nonmanifold_edges\":%zu,\"winding_conflicts\":%zu,"
+				   "\"degenerate_faces\":%zu,\"t_junction_edges\":%zu}",topology->boundary,topology->nonmanifold,
+				   topology->winding,topology->degenerate,topology->junctions);
+		puts("}");
+		return;
+	}
 	printf("file: %s\n", path);
+	if (bounded) {
+		printf("  bounds (frame 0, LOD 0, Quake XYZ, scale %.9g)\n"
+			   "    mins  : %.9g %.9g %.9g\n    maxs  : %.9g %.9g %.9g\n    size  : %.9g %.9g %.9g\n",
+			   scale,mins[0],mins[1],mins[2],maxs[0],maxs[1],maxs[2],size[0],size[1],size[2]);
+	}
+	if (topology)
+		printf("  topology: %zu boundary edges, %zu non-manifold edges, %zu winding conflicts, "
+			   "%zu degenerate faces, %zu T-junction edges\n",topology->boundary,topology->nonmanifold,
+			   topology->winding,topology->degenerate,topology->junctions);
 	if (m->is_player_bundle) {
 		printf("  player   : yes (head=%d, upper=%d, lower=%d frames)\n", m->part_numFrames[0],
 			   m->part_numFrames[1], m->part_numFrames[2]);
@@ -261,7 +316,9 @@ int main(int argc, char **argv) {
 			want_subcmd_help = 1; /* bare "modelconverter info" with no file */
 		if (want_subcmd_help) {
 			if (!strcmp(verb, "info")) {
-				printf("Usage: %s info <file> [-v]\n\nPrint summary information about a model file.\n", argv[0]);
+				printf("Usage: %s info <file> [--scale <N>] [--topology] [--json]\n\n"
+					   "Print model info and frame-0, LOD-0 bounds in Quake XYZ (Z up).\n"
+					   "Use --scale to check dimensions before exporting. Default: 1.\n", argv[0]);
 				return 0;
 			} else if (!strcmp(verb, "validate")) {
 				printf("Usage: %s validate <file> [-v]\n\nRun format-limit and sanity checks. Exits non-zero on issues.\n", argv[0]);
@@ -319,6 +376,8 @@ int main(int argc, char **argv) {
 	int want_skin = 0;
 	int want_shader = 0;
 	int info_only = 0;
+	int json_info = 0;
+	int inspect_topology = 0, repair = 0;
 	int validate_only = 0;
 	int no_auto_skin = 0;
 	int no_auto_shader = 0;
@@ -418,6 +477,12 @@ int main(int argc, char **argv) {
 			mc_q3shader_set_max_depth(atoi(argv[++i]));
 		} else if (!strcmp(a, "--info")) {
 			info_only = 1;
+		} else if (!strcmp(a, "--json")) {
+			json_info = 1;
+		} else if (!strcmp(a, "--topology")) {
+			inspect_topology = 1;
+		} else if (!strcmp(a, "--repair")) {
+			repair = 1;
 		} else if (!strcmp(a, "--validate")) {
 			info_only = 1; /* implies no output write */
 			validate_only = 1;
@@ -427,6 +492,12 @@ int main(int argc, char **argv) {
 			return 2;
 		}
 	}
+	if (((json_info || inspect_topology) && (!info_only || validate_only)) || (repair && info_only)) {
+		MC_ERR("error: --json and --topology apply to info, --repair applies to conversion\n");
+		return 2;
+	}
+	if (json_info)
+		mc_verbose = -1;
 
 	if (!input) {
 		MC_ERR("error: --input is required\n");
@@ -492,6 +563,8 @@ int main(int argc, char **argv) {
 		case MC_FMT_GLB:
 			if (map_output)
 				rc = mc_load_gltf_for_map(input, &model, fps, output);
+			else if (info_only)
+				rc = mc_inspect_gltf(input, &model, fps);
 			else if (requested_format == MC_FMT_MD3 && !player_mode)
 				rc = mc_load_gltf_for_md3(input, &model, fps, output);
 			else
@@ -586,7 +659,13 @@ int main(int argc, char **argv) {
 	}
 
 	if (info_only) {
-		print_info(&model, input);
+		mc_mesh_stats_t stats;
+		if (inspect_topology && mc_mesh_topology(&model,1e-4,0,&stats)) {
+			MC_ERR("error: cannot inspect mesh topology\n");
+			mc_model_free(&model);
+			return 1;
+		}
+		print_info(&model, input, scale, json_info, inspect_topology ? &stats : NULL);
 		rc = 0;
 		if (validate_only) {
 			rc = validate_model(&model, input);
@@ -630,6 +709,16 @@ int main(int argc, char **argv) {
 			mc_model_free(&model);
 			return 1;
 		}
+	}
+
+	if (repair) {
+		mc_mesh_stats_t stats;
+		if (mc_mesh_topology(&model,1e-4,1,&stats)) {
+			MC_ERR("error: --repair requires a static mesh without skeletal or shader deformations\n");
+			mc_model_free(&model);
+			return 1;
+		}
+		MC_INFO("mesh: stitched %zu T-junction edges\n",stats.junctions);
 	}
 
 	if (!map_output && gen_lods > 0) {
@@ -760,7 +849,7 @@ int main(int argc, char **argv) {
 		case MC_FMT_MAP:
 			if (inFmt != MC_FMT_GLTF && inFmt != MC_FMT_GLB)
 				mc_copy_map_textures(output, &model, asset_roots);
-			wrc = mc_save_hybrid_map(output, &model, scale, decimate_ratio, asset_roots);
+			wrc = mc_save_hybrid_map(output, &model, scale, gltf_input ? 64 : 1, decimate_ratio, asset_roots);
 			break;
 		default:
 			break;
@@ -794,8 +883,8 @@ int main(int argc, char **argv) {
 		mc_save_q3shader(shaderPath, &model);
 	}
 
-	if (mc_verbose)
-		print_info(&model, output);
+	if (mc_verbose > 0)
+		print_info(&model, input, map_output || static_md3 ? scale : 1, 0, NULL);
 
 	mc_model_free(&model);
 	return 0;

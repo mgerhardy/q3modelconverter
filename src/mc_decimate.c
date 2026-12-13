@@ -239,7 +239,7 @@ static int preserves_faces(const int_vec_t *incident, const int *triV, const flo
 }
 
 typedef struct {
-	float attributes[5];
+	float attributes[8];
 	int index;
 } map_vertex_t;
 
@@ -248,17 +248,19 @@ static int compare_map_vertices(const void *a, const void *b) {
 	return memcmp(v->attributes, w->attributes, sizeof(v->attributes));
 }
 
-static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, int *parent) {
-	/* ASE and 3DS expand shared vertices. Recover adjacency across matching UVs. */
+static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, int *parent, int keep_normals) {
+	/* Recover adjacency across coincident corners with matching attributes. */
 	map_vertex_t *vertices = mc_calloc((size_t)s->numVerts, sizeof(*vertices));
 	int *remap = mc_malloc((size_t)s->numVerts * sizeof(*remap));
 	for (int i = 0; i < s->numVerts; ++i) {
 		memcpy(vertices[i].attributes, &s->xyz[(size_t)i * 3], 3 * sizeof(float));
-		for (int k = 0; k < 3; ++k)
-			if (vertices[i].attributes[k] == 0.0f)
-				vertices[i].attributes[k] = 0.0f;
 		if (s->st)
 			memcpy(vertices[i].attributes + 3, &s->st[(size_t)i * 2], 2 * sizeof(float));
+		if (keep_normals && s->normal)
+			memcpy(vertices[i].attributes + 5, &s->normal[(size_t)i * 3], 3 * sizeof(float));
+		for (int k = 0; k < 8; ++k)
+			if (vertices[i].attributes[k] == 0.0f)
+				vertices[i].attributes[k] = 0.0f;
 		vertices[i].index = i;
 	}
 	qsort(vertices, (size_t)s->numVerts, sizeof(*vertices), compare_map_vertices);
@@ -279,12 +281,16 @@ static void weld_map_indices(const mc_surface_t *s, int *indices, int *alive, in
 	free(vertices);
 }
 
-static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int for_map) {
+enum { DECIMATE_MODEL, DECIMATE_MAP_FIT, DECIMATE_MAP_DETAIL };
+
+static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int mode) {
+	const int for_map = mode != DECIMATE_MODEL;
+	const int keep_seams = mode == DECIMATE_MAP_DETAIL;
 	const int oldVerts = s->numVerts;
 	const int oldTris = s->numTris;
 	if (targetTris >= oldTris || oldTris <= 1) {
-		if (for_map && oldTris > 1)
-			weld_map_indices(s, s->indices, NULL, NULL);
+		if (mode == DECIMATE_MAP_FIT && oldTris > 1)
+			weld_map_indices(s, s->indices, NULL, NULL, 0);
 		return 0;
 	}
 	if (targetTris < 1) targetTris = 1;
@@ -300,7 +306,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 	for (int i = 0; i < oldTris; ++i) triAlive[i] = 1;
 	memcpy(triV, s->indices, sizeof(int) * (size_t)oldTris * 3);
 	if (for_map)
-		weld_map_indices(s, triV, vertAlive, vertParent);
+		weld_map_indices(s, triV, vertAlive, vertParent, keep_seams);
+	unsigned char *locked = keep_seams ? mc_calloc((size_t)oldVerts, 1) : NULL;
 
 	/* Per-vertex (frame_count x 3) positions, accumulated independently
 	   per frame - this is the buffer we update in place during
@@ -380,9 +387,13 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		}
 	}
 	for (int i = 0; i < hashCap; ++i) {
-		if (eh[i].key == (uint64_t)-1 || eh[i].side != 1) continue;
+		if (eh[i].key == (uint64_t)-1 || eh[i].side == 2) continue;
 		int a = (int)(eh[i].key >> 32);
 		int b = (int)(eh[i].key & 0xffffffffu);
+		if (locked)
+			locked[a] = locked[b] = 1;
+		if (eh[i].side != 1)
+			continue;
 		int t = eh[i].tri;
 		const float *pa = &frame0[a * 3], *pb = &frame0[b * 3];
 		int c = triV[t * 3 + 0];
@@ -427,7 +438,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 		int idx[3] = {triV[t * 3 + 0], triV[t * 3 + 1], triV[t * 3 + 2]};
 		for (int k = 0; k < 3; ++k) {
 			int a = idx[k], b = idx[(k + 1) % 3];
-			if (a >= b) continue; /* push only canonical orientation */
+			if (a >= b || (locked && (locked[a] || locked[b]))) continue;
 			qem_t sum = Q[a]; qem_add(&sum, &Q[b]);
 			double tParam, cost;
 			cost = edge_optimum(&sum, &xyz[a * 3], &xyz[b * 3], &tParam);
@@ -537,7 +548,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 			int *vs = &triV[t * 3];
 			for (int k = 0; k < 3; ++k) {
 				int u = vs[k];
-				if (u == v0) continue;
+				if (u == v0 || (locked && locked[u])) continue;
 				int a = v0 < u ? v0 : u;
 				int b = v0 < u ? u : v0;
 				qem_t sum2 = Q[a]; qem_add(&sum2, &Q[b]);
@@ -658,6 +669,7 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 	free(vertTris);
 	free(triAlive); free(triV);
 	free(vertAlive); free(vertParent);
+	free(locked);
 	free(xyz); free(nrm); free(st);
 	free(newIdxOf);
 	return 0;
@@ -667,7 +679,8 @@ static int decimate_surface(mc_surface_t *s, int numFrames, int targetTris, int 
 /* Public entry point                                                 */
 /* ------------------------------------------------------------------ */
 
-static int decimate_model(mc_model_t *m, float ratio, int for_map) {
+static int decimate_model(mc_model_t *m, float ratio, int mode) {
+	const int for_map = mode != DECIMATE_MODEL;
 	if (!m || (ratio >= 1.0f && !for_map)) return 0;
 	if (ratio < 0.0f) ratio = 0.0f;
 	for (int i = 0; i < m->numSurfaces; ++i) {
@@ -686,7 +699,7 @@ static int decimate_model(mc_model_t *m, float ratio, int for_map) {
 		int targetT = (int)floorf((float)oldT * ratio + 0.5f);
 		if (targetT < 1) targetT = 1;
 		if (targetT >= oldT && !for_map) continue;
-		if (decimate_surface(s, m->numFrames, targetT, for_map) != 0)
+		if (decimate_surface(s, m->numFrames, targetT, mode) != 0)
 			return -1;
 		MC_LOG("decimate: surface %d '%s' tris %d->%d (verts %d->%d)\n",
 			   i, s->name, oldT, s->numTris, oldV, s->numVerts);
@@ -723,11 +736,15 @@ static int decimate_model(mc_model_t *m, float ratio, int for_map) {
 }
 
 int mc_decimate(mc_model_t *m, float ratio) {
-	return decimate_model(m, ratio, 0);
+	return decimate_model(m, ratio, DECIMATE_MODEL);
 }
 
 int mc_decimate_map(mc_model_t *m, float ratio) {
-	return decimate_model(m, ratio, 1);
+	return decimate_model(m, ratio, DECIMATE_MAP_FIT);
+}
+
+int mc_decimate_detail(mc_model_t *m, float ratio) {
+	return m->numFrames == 1 ? decimate_model(m, ratio, DECIMATE_MAP_DETAIL) : -1;
 }
 
 /* ------------------------------------------------------------------ */

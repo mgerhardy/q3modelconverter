@@ -48,6 +48,7 @@ set(LIB_SRCS
 
 	src/mc_subdivide.c
 	src/mc_decimate.c
+	src/mc_mesh.c
 
 	src/miniz/miniz.c
 	src/miniz/miniz_tdef.c
@@ -106,6 +107,11 @@ set_tests_properties(validate_cube_subcmd PROPERTIES DEPENDS roundtrip)
 add_test(NAME info_cube_subcmd
 	COMMAND ${PROJECT_NAME} info ${CMAKE_BINARY_DIR}/cube.md3)
 set_tests_properties(info_cube_subcmd PROPERTIES DEPENDS roundtrip)
+
+add_test(NAME info_cube_bounds_json
+	COMMAND ${PROJECT_NAME} info ${CMAKE_BINARY_DIR}/cube.glb --scale 384 --json)
+set_tests_properties(info_cube_bounds_json PROPERTIES DEPENDS roundtrip
+	PASS_REGULAR_EXPRESSION "\"mins\":\\[-384,-384,-384\\].*\"size\":\\[768,768,768\\]")
 
 add_test(NAME convert_cube_md3_to_glb
 	COMMAND ${PROJECT_NAME} convert ${CMAKE_BINARY_DIR}/cube.md3 ${CMAKE_BINARY_DIR}/cube_subcmd.glb)

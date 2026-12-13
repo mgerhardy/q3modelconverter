@@ -1129,7 +1129,8 @@ static void extras_parse_skins(const char *json, mc_model_t *m) {
 /* Main loader                                                        */
 /* ------------------------------------------------------------------ */
 
-static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const char *map_path, const char *md3_path) {
+static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const char *map_path, const char *md3_path,
+					int inspect) {
 	cgltf_options opts = {0};
 	cgltf_data *data = NULL;
 	cgltf_result r = cgltf_parse_file(&opts, path, &data);
@@ -1485,7 +1486,7 @@ static int load_gltf(const char *path, mc_model_t *out, float fps_hint, const ch
 			if (s->lod == 0)
 				s->lod = infer_lod_from_node(node);
 
-			resolve_material(prim->material, data, asset_path ? NULL : base_dir, gltf_dir, s);
+			resolve_material(prim->material, data, asset_path || inspect ? NULL : base_dir, gltf_dir, s);
 			if (base && base->texture->image && (s->lod == 0 || !map_path) &&
 				emit_map_texture(base->texture->image, (size_t)(base->texture->image - data->images),
 								 gltf_dir, asset_path, s) != 0) {
@@ -1999,13 +2000,17 @@ finish:
 }
 
 int mc_load_gltf(const char *path, mc_model_t *out, float fps_hint) {
-	return load_gltf(path, out, fps_hint, NULL, NULL);
+	return load_gltf(path, out, fps_hint, NULL, NULL, 0);
+}
+
+int mc_inspect_gltf(const char *path, mc_model_t *out, float fps_hint) {
+	return load_gltf(path, out, fps_hint, NULL, NULL, 1);
 }
 
 int mc_load_gltf_for_map(const char *path, mc_model_t *out, float fps_hint, const char *map_path) {
-	return load_gltf(path, out, fps_hint, map_path, NULL);
+	return load_gltf(path, out, fps_hint, map_path, NULL, 0);
 }
 
 int mc_load_gltf_for_md3(const char *path, mc_model_t *out, float fps_hint, const char *md3_path) {
-	return load_gltf(path, out, fps_hint, NULL, md3_path);
+	return load_gltf(path, out, fps_hint, NULL, md3_path, 0);
 }

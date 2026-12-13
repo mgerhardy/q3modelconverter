@@ -8,7 +8,7 @@ _modelconverter() {
     opts="-i --input -o --output --fps --skin --shader --shader-in --skin-in
           --no-auto-skin --no-auto-shader --player --subdivide --decimate --scale --map-scale --q3map2 --map-game --game-path
           --gen-lods --gen-lod-ratios --asset-root --shader-path --shader-depth
-          --info --validate -v --verbose -q --quiet -h --help"
+          --info --json --topology --repair --validate -v --verbose -q --quiet -h --help"
 
     if [[ ${COMP_CWORD} -eq 1 ]]; then
         COMPREPLY=( $(compgen -W "${subcmds} ${opts}" -- "${cur}") )
